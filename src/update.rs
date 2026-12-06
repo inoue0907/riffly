@@ -88,17 +88,26 @@ fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
 }
 
 /// Whether `candidate` is a later version than `current`. Versions are
-/// compared number by number, so 0.1.10 comes after 0.1.9; anything that is
-/// not a number sorts before one, which keeps a pre-release such as
-/// `0.2.0-rc1` behind `0.2.0`.
+/// compared number by number, so 0.1.10 comes after 0.1.9. A pre-release
+/// such as `0.2.0-rc1` is behind `0.2.0`: comparing the whole thing as one
+/// list put `[0, 2, 0, -1]` after `[0, 2, 0]`, since the longer list wins a
+/// tie. Build metadata after `+` is ignored.
 fn is_newer(candidate: &str, current: &str) -> bool {
-    let parts = |version: &str| -> Vec<i64> {
-        version
-            .split(['.', '-', '+'])
+    let parts = |text: &str| -> Vec<i64> {
+        text.split('.')
             .map(|part| part.parse::<i64>().unwrap_or(-1))
             .collect()
     };
-    parts(candidate) > parts(current)
+    // (core numbers, is a release, pre-release parts)
+    let key = |version: &str| {
+        let version = version.split('+').next().unwrap_or("");
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
+        (parts(core), pre.is_none(), pre.map(parts).unwrap_or_default())
+    };
+    key(candidate) > key(current)
 }
 
 /// Download the release and put its `Riffly.exe` where this executable
