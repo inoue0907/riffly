@@ -52,6 +52,15 @@ impl BlockSpec for Paragraph {
         "Text".into()
     }
 
+    fn layout(&self, _: &BlockAttrs, theme: &EditorTheme) -> BlockLayout {
+        BlockLayout {
+            // Enter splits a paragraph in two, and the halves should sit as
+            // close as two lines of one paragraph, not a blank line apart.
+            collapse_with_siblings: true,
+            ..BlockLayout::new(theme)
+        }
+    }
+
     fn placeholder(&self, _: &BlockAttrs) -> SharedString {
         "Write, type '/' for commands…".into()
     }
