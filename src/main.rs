@@ -2,34 +2,28 @@
 // Debug builds keep the console, where `eprintln!` diagnostics go.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use gpui_kit::assets::AllAssets;
-use gpui_kit::component::Root;
-use gpui_kit::*;
 use riffly::editor::block::{BlockAttrs, BlockContent, types};
 use riffly::editor::mark::{HighlightColor, Mark, MarkKind, MarkList};
 use riffly::editor::{self, RifflyEditor};
 use riffly::workspace::{self, Workspace};
+use gpui_kit::component::{Root, Theme, ThemeMode, TitleBar};
+use gpui_kit::{
+    App, AppContext as _, Bounds, Context, Pixels, Window, WindowAppearance, WindowBounds,
+    WindowOptions, px, size,
+};
 
-fn marked_paragraph() -> BlockContent {
-    let text = "Bold, italic, underline, strike, code and a link.";
-    let span = |needle: &str| {
-        let start = text.find(needle).expect("sample text");
-        start..start + needle.len()
-    };
-    BlockContent::paragraph(text).with_marks(MarkList::from_marks(vec![
-        Mark::new(MarkKind::Bold, span("Bold")),
-        Mark::new(MarkKind::Italic, span("italic")),
-        Mark::new(MarkKind::Underline, span("underline")),
-        Mark::new(MarkKind::Strike, span("strike")),
-        Mark::new(MarkKind::Code, span("code")),
-        Mark::new(MarkKind::Highlight(Some(HighlightColor::Yellow)), span("and")),
-        Mark::new(MarkKind::Link("https://tiptap.dev".into()), span("a link")),
-    ]))
+/// `text` with one mark on the first place `part` stands.
+fn marked(text: &str, part: &str, kind: MarkKind) -> BlockContent {
+    let start = text.find(part).unwrap_or_default();
+    let mark = Mark::new(kind, start..start + part.len());
+    BlockContent::paragraph(text).with_marks(MarkList::from_marks(vec![mark]))
 }
 
+/// What the first run opens: a short tour of what a page can hold.
 fn demo_document() -> Vec<BlockContent> {
-    let code = "fn greet(name: &str) {\n    println!(\"hello, {name}\");\n}";
-
+    let heading = |level: u8, text: &str| {
+        BlockContent::new(types::HEADING, text).with_attrs(BlockAttrs::level(level))
+    };
     vec![
         BlockContent::new(types::HEADING, "Welcome to Riffly").with_attrs(BlockAttrs::level(1)),
         BlockContent::paragraph(
@@ -37,52 +31,51 @@ fn demo_document() -> Vec<BlockContent> {
              markdown, like the files an AI just wrote. Open one with Ctrl+O, \
              split the window with Ctrl+\\ and press F1 for every shortcut.",
         ),
-        BlockContent::new(types::HEADING, "Inline formatting").with_attrs(BlockAttrs::level(2)),
-        marked_paragraph(),
-        BlockContent::new(types::HEADING, "Lists").with_attrs(BlockAttrs::level(2)),
-        BlockContent::new(types::BULLET_LIST, "Type - or * to start a bullet list"),
-        BlockContent::new(types::BULLET_LIST, "Tab nests, Shift-Tab lifts").with_indent(1),
-        BlockContent::new(types::ORDERED_LIST, "Numbered lists start with 1."),
-        BlockContent::new(types::TASK_LIST, "Finish the editor").with_attrs(BlockAttrs {
-            checked: true,
-            ..Default::default()
-        }),
-        BlockContent::new(types::TASK_LIST, "Ship it"),
-        BlockContent::new(types::BLOCKQUOTE, "Type / anywhere to insert a block."),
-        BlockContent::new(types::CODE_BLOCK, code).with_attrs(BlockAttrs::language("rust")),
-        BlockContent::new(types::HEADING, "Tables").with_attrs(BlockAttrs::level(2)),
-        editor::table_content(&[
-            &["Name", "Role", "Notes"],
-            &["Ada", "Author", "Wrote the first program"],
-            &["Grace", "Compiler", "Coined the bug"],
-        ]),
-        BlockContent::new(types::HORIZONTAL_RULE, ""),
-        BlockContent::new(types::CALLOUT, "Callouts hold a note worth keeping."),
+        heading(2, "Writing"),
+        marked(
+            "Select some words to style them, or type the markdown for it.",
+            "Select some words",
+            MarkKind::Highlight(Some(HighlightColor::Yellow)),
+        ),
+        marked(
+            "Press Ctrl+/ for everything that can be inserted.",
+            "Ctrl+/",
+            MarkKind::Code,
+        ),
+        BlockContent::new(types::TASK_LIST, "Open a file of your own"),
+        BlockContent::new(types::TASK_LIST, "Tick this with Ctrl+Enter"),
+        heading(2, "Reviewing"),
+        marked(
+            "Leave a comment on a passage and step through them with the keyboard.",
+            "comment",
+            MarkKind::Bold,
+        ),
+        BlockContent::new(types::BLOCKQUOTE, "Comments stay in this window; they are not saved."),
+        BlockContent::new(types::CODE_BLOCK, "fn main() {\n    println!(\"Hello\");\n}")
+            .with_attrs(BlockAttrs::language("rust")),
         BlockContent::paragraph(""),
     ]
 }
 
 /// Development aid: `RIFFLY_DEMO=toolbar` or `RIFFLY_DEMO=slash` starts the
-/// window with that surface open, so it can be reviewed without driving the
-/// pointer.
+/// welcome page in that state, so it can be looked at without driving the
+/// mouse. `focus`, `caret` (at byte `RIFFLY_CARET` of the first paragraph),
+/// `comment` and `empty` (around a paragraph saying `RIFFLY_LINE`) are others.
 fn open_demo_state(editor: &mut RifflyEditor, window: &mut Window, cx: &mut Context<RifflyEditor>) {
     if std::env::var("RIFFLY_DEMO").is_ok() {
-        window.activate_window();
+        editor.focus_document(window, cx);
     }
     match std::env::var("RIFFLY_DEMO").as_deref() {
-        Ok("toolbar") => editor.select_text_in_block(3, 0..12, window, cx),
-        Ok("focus") => editor.select_text_in_block(3, 5..5, window, cx),
+        Ok("toolbar") => editor.select_text_in_block(1, 0..6, window, cx),
         Ok("caret") => {
-            // Review aid: put the caret at a byte offset inside block 1, so
-            // two runs can be compared pixel by pixel.
             let at: usize = std::env::var("RIFFLY_CARET")
                 .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
+                .and_then(|at| at.parse().ok())
+                .unwrap_or_default();
             editor.select_text_in_block(1, at..at, window, cx);
         }
         Ok("comment") => {
-            editor.select_text_in_block(3, 0..12, window, cx);
+            editor.select_text_in_block(1, 0..6, window, cx);
             editor.add_comment(window, cx);
         }
         // The caret in an empty line between two paragraphs.
@@ -165,17 +158,14 @@ fn main() {
     // An update leaves the executable it replaced beside the new one; it is
     // not running now, so it can go.
     riffly::update::clean_up();
-    let app = gpui_kit::application().with_assets(AllAssets);
 
-    app.run(move |cx| {
+    gpui_kit::application().with_assets(editor::ui::ASSETS).run(|cx: &mut App| {
         gpui_kit::init(cx);
+        editor::init(cx);
 
-        // Review aid: `RIFFLY_THEME=dark` starts in the dark palette, and
-        // `RIFFLY_FONT_SIZE=<px>` changes the base the document is measured
-        // in — the whole editor scales with it, headings and tables
-        // together.
-        // Otherwise the palette is the one picked last time, or the
-        // system's when none has been picked.
+        // For trying things out: `RIFFLY_THEME` (`dark` or `light`) overrides
+        // the remembered palette, and `RIFFLY_FONT_SIZE` the text size in pixels.
+        // With neither, last time's palette is used, or the system's at first.
         let config_dir = workspace::default_config_dir();
         let saved = workspace::settings::Settings::load(config_dir.as_deref()).appearance;
         let dark = match std::env::var("RIFFLY_THEME").as_deref() {
@@ -190,23 +180,13 @@ fn main() {
                 ),
             },
         };
-        gpui_kit::component::Theme::change(
-            if dark {
-                gpui_kit::component::ThemeMode::Dark
-            } else {
-                gpui_kit::component::ThemeMode::Light
-            },
-            None,
-            cx,
-        );
+        let mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+        Theme::change(mode, None, cx);
         if let Ok(size) = std::env::var("RIFFLY_FONT_SIZE")
             && let Ok(size) = size.parse::<f32>()
         {
-            cx.global_mut::<gpui_kit::component::Theme>().font_size = px(size);
+            editor::theme::set_text_size(px(size), cx);
         }
-
-        editor::init(cx);
-        editor::theme::init_appearance_actions(cx);
         workspace::init(cx);
         riffly::pdf::init(cx);
 
@@ -216,8 +196,7 @@ fn main() {
             .skip(1)
             .map(std::path::PathBuf::from)
             .collect();
-
-        // The document wears the template's own palette unless the reader
+        // The colours are the theme picked last time, unless a review run
         // asks for the framework's: `RIFFLY_PALETTE=kit`.
         let color_theme = workspace::settings::Settings::load(config_dir.as_deref())
             .color_theme
@@ -225,7 +204,7 @@ fn main() {
         if std::env::var("RIFFLY_PALETTE").as_deref() != Ok("kit")
             && let Err(error) = editor::theme::apply_color_theme(&color_theme, cx)
         {
-            eprintln!("the template palette could not be loaded: {error}");
+            eprintln!("riffly: colour theme {color_theme}: {error:#}");
         }
 
         // Where the window was last time, if that is still on a screen. On
@@ -249,12 +228,12 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             show: native.is_none(),
+            titlebar: Some(TitleBar::title_bar_options()),
             ..Default::default()
         };
-
         cx.spawn(async move |cx| {
             cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| {
+                let workspace = cx.new(|cx| {
                     let mut workspace = Workspace::new(config_dir.clone(), cx);
                     let first_run = workspace.take_first_run();
                     if files.is_empty() && (first_run || std::env::var("RIFFLY_DEMO").is_ok()) {
@@ -278,10 +257,11 @@ fn main() {
                         window.activate_window();
                     }
                 }
-                cx.new(|cx| Root::new(view, window, cx))
+                cx.new(|cx| Root::new(workspace, window, cx))
             })
-            .expect("failed to open window");
+            .expect("the window should open");
         })
         .detach();
+        cx.activate(true);
     });
 }

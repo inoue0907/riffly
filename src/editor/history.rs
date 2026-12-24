@@ -1,153 +1,72 @@
-//! Document-level undo and redo.
-//!
-//! Each block input keeps its own undo stack, but a block editor undoes
-//! the document: splitting a block, turning it into a heading and typing into
-//! it are all steps in one history. The editor therefore takes the `Undo` and
-//! `Redo` actions for itself and replays whole-document snapshots.
+//! Undo as a list of whole pages. Blocks are shared between them, so a step
+//! costs a pointer per block and the text of the ones it changed.
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, Focusable as _, Window};
+use super::page::Page;
 
-use super::block::{BlockContent, BlockId};
-use super::view::{Caret, RifflyEditor};
+/// Typing closer together than this is one step.
+const TYPING_PAUSE: Duration = Duration::from_millis(500);
+/// How far back undo goes; past this the oldest steps are dropped.
+const MOST_STEPS: usize = 1000;
 
-/// Typing within this window of the last recorded step joins that step,
-/// matching the grouping a text editor's own history uses.
-const COALESCE: Duration = Duration::from_millis(500);
-
-/// The document as one undo step.
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    blocks: Vec<BlockContent>,
-    /// Block index and byte offset of the caret when the step was taken.
-    caret: Option<(usize, usize)>,
-    /// Comment threads, keyed by block *index*: restoring mints new block
-    /// ids, so a thread that named a block by id would be orphaned.
-    threads: Vec<(usize, super::comments::Thread)>,
-}
-
-/// Why a step is being recorded, which decides whether it joins the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// A run of typing, coalesced by time.
+    /// Characters put in or taken out one after another.
     Typing,
-    /// A structural change: always its own step.
-    Structural,
+    Erasing,
+    /// Anything else, always undone by itself.
+    Whole,
 }
 
 #[derive(Default)]
 pub struct History {
-    past: Vec<Snapshot>,
-    future: Vec<Snapshot>,
-    last_recorded: Option<Instant>,
-    last_step: Option<Step>,
-    /// Set while a snapshot is being applied, so replaying does not record.
-    replaying: bool,
+    undo: Vec<Page>,
+    redo: Vec<Page>,
+    last: Option<(Step, Instant)>,
 }
 
 impl History {
-    pub fn can_undo(&self) -> bool {
-        !self.past.is_empty()
+    /// Notes an edit that has just been made, given the page before it.
+    pub fn record(&mut self, before: Page, step: Step, now: Instant) {
+        self.redo.clear();
+        let joins = step != Step::Whole
+            && self.last.is_some_and(|(last, at)| last == step && now - at < TYPING_PAUSE);
+        self.last = Some((step, now));
+        if joins {
+            return;
+        }
+        if self.undo.len() == MOST_STEPS {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
     }
 
-    pub fn can_redo(&self) -> bool {
-        !self.future.is_empty()
+    /// Ends the current run of typing, as moving the caret does.
+    pub fn pause(&mut self) {
+        self.last = None;
     }
 
-    fn joins_last(&self, step: Step) -> bool {
-        if step != Step::Typing || self.last_step != Some(Step::Typing) {
+    pub fn undo(&mut self, page: &mut Page) -> bool {
+        Self::step(&mut self.undo, &mut self.redo, page, &mut self.last)
+    }
+
+    pub fn redo(&mut self, page: &mut Page) -> bool {
+        Self::step(&mut self.redo, &mut self.undo, page, &mut self.last)
+    }
+
+    fn step(
+        from: &mut Vec<Page>,
+        to: &mut Vec<Page>,
+        page: &mut Page,
+        last: &mut Option<(Step, Instant)>,
+    ) -> bool {
+        *last = None;
+        let Some(earlier) = from.pop() else {
             return false;
-        }
-        self.last_recorded
-            .is_some_and(|at| at.elapsed() < COALESCE)
-    }
-}
-
-impl RifflyEditor {
-    /// Snapshot the document before a change, unless it joins the last step.
-    pub(crate) fn record(&mut self, step: Step, cx: &Context<Self>) {
-        if self.history.replaying || self.history.joins_last(step) {
-            self.history.last_recorded = Some(Instant::now());
-            return;
-        }
-        let snapshot = self.snapshot(cx);
-        self.history.past.push(snapshot);
-        self.history.future.clear();
-        self.history.last_recorded = Some(Instant::now());
-        self.history.last_step = Some(step);
-    }
-
-    fn snapshot(&self, cx: &Context<Self>) -> Snapshot {
-        let caret = self
-            .span_ends()
-            .and_then(|(low, _)| Some((self.index_of(low.block)?, low.offset)))
-            .or_else(|| {
-                let ix = self.index_of(self.focused_id()?)?;
-                Some((ix, self.blocks[ix].state.read(cx).cursor()))
-            });
-        let threads = self
-            .comment_threads()
-            .iter()
-            .filter_map(|thread| Some((self.index_of(thread.block())?, thread.clone())))
-            .collect();
-        Snapshot {
-            blocks: self.content(),
-            caret,
-            threads,
-        }
-    }
-
-    pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(previous) = self.history.past.pop() else {
-            return;
         };
-        let current = self.snapshot(cx);
-        self.history.future.push(current);
-        self.restore(previous, window, cx);
-    }
-
-    pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(next) = self.history.future.pop() else {
-            return;
-        };
-        let current = self.snapshot(cx);
-        self.history.past.push(current);
-        self.restore(next, window, cx);
-    }
-
-    fn restore(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.replaying = true;
-        self.history.last_step = None;
-        self.suggestion = None;
-        self.link_editor = None;
-        self.span = None;
-        self.inner = None;
-        self.pending_join = None;
-        self.press = None;
-        self.context_menu = None;
-        self.focused = None;
-        self.blocks.clear();
-
-        let mut ids: Vec<BlockId> = Vec::with_capacity(snapshot.blocks.len());
-        for (ix, content) in snapshot.blocks.into_iter().enumerate() {
-            ids.push(self.insert_block(ix, content, window, cx));
-        }
-
-        self.restore_comment_threads(&snapshot.threads, &ids);
-
-        if let Some((ix, offset)) = snapshot.caret
-            && let Some(id) = ids.get(ix).copied()
-        {
-            self.focus_block(id, Caret::At(offset), window, cx);
-            // The inputs were only just created, so they reach the window's
-            // focus tree on the next frame; focus again once they are there.
-            if let Some(ix) = self.index_of(id) {
-                let handle = self.blocks[ix].state.focus_handle(cx);
-                window.defer(cx, move |window, cx| handle.focus(window, cx));
-            }
-        }
-        self.history.replaying = false;
-        cx.notify();
+        to.push(page.clone());
+        page.restore(earlier);
+        true
     }
 }

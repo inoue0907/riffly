@@ -1,16 +1,16 @@
 //! Documents on disk are markdown: [`parse`] turns a file into blocks, and
 //! [`RifflyEditor::to_markdown`] writes them back.
 //!
-//! The format is the one the clipboard already speaks (`selection.rs`), with
-//! the node types it has no syntax for spelled the way common markdown
+//! The format is the one the clipboard already speaks (`page/clipboard.rs`),
+//! with the node types it has no syntax for spelled the way common markdown
 //! dialects spell them: an image is `![alt](src)` and a callout is a GitHub
 //! alert, `> [!NOTE]`. Inline marks are not written, so a file keeps the
 //! document's structure and text but not its formatting or its comments.
 
 use gpui_kit::App;
 
-use super::block::{BlockAttrs, BlockContent, types};
-use super::grid::table_content;
+use super::block::{BlockAttrs, BlockContent, table_content, types};
+use super::page::Page;
 use super::view::RifflyEditor;
 
 /// The callout marker, a GitHub alert.
@@ -18,31 +18,63 @@ const CALLOUT_PREFIX: &str = "[!NOTE]";
 
 impl RifflyEditor {
     /// The whole document as markdown, block by block, blank-line separated.
-    pub fn to_markdown(&self, cx: &App) -> String {
-        let mut out: Vec<String> = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            let indent = "    ".repeat(block.indent);
-            let text = match block.ty.as_ref() {
-                types::IMAGE => {
-                    let src = block.attrs.src.clone().unwrap_or_default();
-                    let alt = block.attrs.alt.clone().unwrap_or_default();
-                    format!("![{alt}]({src})")
-                }
-                types::CALLOUT => format!(
-                    "> {CALLOUT_PREFIX}\n{}",
-                    quote_lines(&block.text)
-                ),
-                types::BLOCKQUOTE => quote_lines(&block.text),
-                types::PARAGRAPH if block.text.is_empty() => continue,
-                types::PARAGRAPH => format!("{indent}{}", block.text),
-                _ => self.markdown_of(&[block.id], cx),
-            };
-            out.push(text);
-        }
-        let mut text = out.join("\n\n");
-        text.push('\n');
-        text
+    pub fn to_markdown(&self, _cx: &App) -> String {
+        write(self.page())
     }
+}
+
+/// A page as a file's text.
+pub fn write(page: &Page) -> String {
+    let numbers = page.numbers();
+    let blocks: Vec<String> = page
+        .blocks()
+        .iter()
+        .zip(numbers)
+        .filter(|(block, _)| !block.is_empty_paragraph())
+        .map(|(block, number)| block_text(block, number))
+        .collect();
+    let mut text = blocks.join("\n\n");
+    text.push('\n');
+    text
+}
+
+/// One block as markdown; `number` is what a numbered item shows.
+pub fn block_text(block: &BlockContent, number: u64) -> String {
+    let indent = "    ".repeat(block.indent);
+    let text = &block.text;
+    match block.ty.as_ref() {
+        types::HEADING => {
+            format!("{} {text}", "#".repeat(block.attrs.level.clamp(1, 6) as usize))
+        }
+        // Markdown has no toggle. A bullet keeps its text, and what is nested
+        // under it nested.
+        types::BULLET_LIST | types::TOGGLE => format!("{indent}- {text}"),
+        types::ORDERED_LIST => format!("{indent}{number}. {text}"),
+        types::TASK_LIST => {
+            format!("{indent}- [{}] {text}", if block.attrs.checked { "x" } else { " " })
+        }
+        types::BLOCKQUOTE => quote_lines(text),
+        types::CALLOUT => format!("> {CALLOUT_PREFIX}\n{}", quote_lines(text)),
+        types::CODE_BLOCK => {
+            format!("```{}\n{text}\n```", block.attrs.language.as_deref().unwrap_or_default())
+        }
+        types::HORIZONTAL_RULE => "---".to_string(),
+        types::IMAGE => {
+            let src = block.attrs.src.clone().unwrap_or_default();
+            let alt = block.attrs.alt.clone().unwrap_or_default();
+            format!("![{alt}]({src})")
+        }
+        types::TABLE => table_text(&block.rows),
+        _ => format!("{indent}{text}"),
+    }
+}
+
+fn table_text(rows: &[Vec<String>]) -> String {
+    // A row is one line, so a break inside a cell can only be a space.
+    let line = |row: &Vec<String>| format!("| {} |", row.join(" | ").replace('\n', " "));
+    let mut lines: Vec<String> = rows.iter().map(line).collect();
+    lines.insert(1, format!("|{}", " --- |".repeat(rows[0].len())));
+    lines.join("\n")
 }
 
 fn quote_lines(text: &str) -> String {

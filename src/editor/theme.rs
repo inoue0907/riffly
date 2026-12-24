@@ -1,479 +1,33 @@
-//! The editor's own token layer: every size, rhythm and colour the document
-//! is drawn with, in one place an application can change.
+//! How the page looks: sizes that all follow one text size, and the colours.
 //!
-//! Nothing here is a literal at a call site. The metrics are multiples of the
-//! active theme's base font size — so the whole document zooms as one system
-//! when `Theme::font_size` changes, the way a `rem` scale does on the web —
-//! and the colours are either roles read straight from `gpui-kit` or, where
-//! the editor invents something the framework has no name for (the wash
-//! behind commented text, the palette a highlight mark picks from), fields an
-//! application can set.
-//!
-//! ```ignore
-//! EditorTheme::customize(cx, |theme, _| {
-//!     theme.page_width = theme.rem * 52.;
-//!     theme.comment_fill = theme.accent_wash;
-//! });
-//! ```
-//!
-//! The customization is re-applied whenever the `gpui-kit` theme changes, so
-//! it survives a switch to dark and a change of base size.
+//! The component library's theme stays the source of the page, border,
+//! selection, caret and accent colours. What a document needs beyond those is
+//! worked out here once per theme change and kept in [`EditorTheme`], so the
+//! painting code only reads fields.
 
 use std::rc::Rc;
 
-use gpui_kit::component::{ActiveTheme, Theme};
-use gpui_kit::{App, FontWeight, Global, Hsla, Pixels, px};
+use anyhow::Context as _;
+use gpui_kit::component::{Theme, ThemeMode, ThemeSet};
+use gpui_kit::{App, BorrowAppContext as _, Global, Hsla, KeyBinding, Pixels, SharedString};
+use gpui_kit::{actions, black, px, rgb};
 
 use super::mark::{HighlightColor, TextColor};
 
-/// How a heading of one level is set: its size as a multiple of the base, its
-/// weight, and the space above it as a multiple of its *own* size.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HeadingStyle {
-    pub size: Pixels,
-    pub weight: FontWeight,
-    pub line_height: f32,
-    /// Space above, in multiples of this heading's own size — the template's
-    /// `em`-relative margins.
-    pub margin_above: f32,
-}
+actions!(riffly, [ToggleAppearance, ZoomIn, ZoomOut, ZoomReset]);
 
-/// The nine text colours a `textStyle` mark can carry.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TextPalette {
-    pub gray: Hsla,
-    pub brown: Hsla,
-    pub orange: Hsla,
-    pub yellow: Hsla,
-    pub green: Hsla,
-    pub blue: Hsla,
-    pub purple: Hsla,
-    pub pink: Hsla,
-    pub red: Hsla,
-}
+/// The text sizes zooming walks through, in pixels.
+const ZOOM_STEPS: [f32; 7] = [13., 14., 16., 18., 20., 24., 28.];
+const DEFAULT_SIZE: f32 = 16.;
 
-/// The seven washes a `highlight` mark can carry.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HighlightPalette {
-    pub yellow: Hsla,
-    pub green: Hsla,
-    pub blue: Hsla,
-    pub purple: Hsla,
-    pub pink: Hsla,
-    pub red: Hsla,
-    pub gray: Hsla,
-}
-
-/// Everything the editor draws itself with.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EditorTheme {
-    /// The base size the rest is a multiple of: the theme's font size, which
-    /// is also the window's `rem`.
-    pub rem: Pixels,
-
-    // ------------------------------------------------------------ typography
-    /// Body text.
-    pub text_size: Pixels,
-    /// Body leading, as a multiple of the text size.
-    pub line_height: f32,
-    /// Headings one to four; anything deeper uses the last.
-    pub headings: [HeadingStyle; 4],
-    /// Code blocks and inline code.
-    pub code_text_size: Pixels,
-    pub code_line_height: f32,
-    /// Table cells, a step down from the body.
-    pub table_text_size: Pixels,
-    pub table_line_height: f32,
-    /// Labels inside menus, the toolbar and other chrome.
-    pub ui_text_size: Pixels,
-    /// The smallest chrome text: a language name, a toggle's caret label.
-    pub ui_small_text_size: Pixels,
-
-    // ------------------------------------------------------------------ page
-    /// Width of the content column before it starts shrinking with the window.
-    pub page_width: Pixels,
-    /// Space inside the column, left and right.
-    pub page_padding: Pixels,
-    /// Space under the last block, clickable to append a paragraph.
-    pub page_bottom: Pixels,
-
-    // ---------------------------------------------------------------- rhythm
-    /// Space above a block that follows another.
-    pub block_gap: Pixels,
-    /// Space above a block that opens a new section (a list, a quote, a table).
-    pub section_gap: Pixels,
-    /// Indent per nesting level.
-    pub indent_width: Pixels,
-    /// Width reserved for a bullet, number or checkbox.
-    pub marker_width: Pixels,
-    /// Padding inside a block's own surface — a code block, a callout.
-    pub block_padding: Pixels,
-
-    // -------------------------------------------------------------- surfaces
-    /// Corner of a small control: a checkbox, a chip.
-    pub radius_sm: Pixels,
-    /// Corner of a block surface: a code block, a callout, an image.
-    pub radius: Pixels,
-    /// Corner of a floating surface: the slash menu, the toolbar.
-    pub radius_lg: Pixels,
-
-    // ----------------------------------------------------------------- input
-    /// What an input is assumed to keep for itself before it has laid out and
-    /// said otherwise. See [`super::fit::InputFit`].
-    pub input_pad_x: Pixels,
-    pub input_pad_y: Pixels,
-    /// The most of a block an input may claim before the measurement is
-    /// treated as nonsense and ignored.
-    pub max_input_inset: Pixels,
-
-    // --------------------------------------------------------------- colours
-    /// Fill behind an inline `code` mark.
-    pub code_background: Hsla,
-    /// Text of an inline `code` mark.
-    pub code_foreground: Hsla,
-    /// Surface of a code block.
-    pub code_block_background: Hsla,
-    /// The bar down the left of a quote.
-    pub quote_bar: Hsla,
-    /// Surface of a callout.
-    pub callout_background: Hsla,
-    /// Header row of a table.
-    pub table_header_background: Hsla,
-    /// The wash behind commented text.
-    pub comment_fill: Hsla,
-    /// The line under commented text, and beside a quoted thread.
-    pub comment_accent: Hsla,
-    /// Text colours a `textStyle` mark picks from.
-    pub text_palette: TextPalette,
-    /// Washes a `highlight` mark picks from.
-    pub highlight_palette: HighlightPalette,
-}
-
-impl EditorTheme {
-    /// Build the editor's tokens from the active `gpui-kit` theme.
-    pub fn derive(theme: &Theme) -> Self {
-        let rem = theme.font_size;
-        let dark = theme.mode.is_dark();
-        let rems = |n: f32| rem * n;
-
-        Self {
-            rem,
-
-            text_size: rem,
-            line_height: 1.6,
-            headings: [
-                HeadingStyle {
-                    size: rems(1.5),
-                    weight: FontWeight::BOLD,
-                    line_height: 1.3,
-                    margin_above: 3.0,
-                },
-                HeadingStyle {
-                    size: rems(1.25),
-                    weight: FontWeight::BOLD,
-                    line_height: 1.3,
-                    margin_above: 2.5,
-                },
-                HeadingStyle {
-                    size: rems(1.125),
-                    weight: FontWeight::SEMIBOLD,
-                    line_height: 1.3,
-                    margin_above: 2.0,
-                },
-                HeadingStyle {
-                    size: rem,
-                    weight: FontWeight::SEMIBOLD,
-                    line_height: 1.3,
-                    margin_above: 2.0,
-                },
-            ],
-            code_text_size: rems(0.875),
-            code_line_height: 1.5,
-            table_text_size: rems(0.9375),
-            table_line_height: 1.5,
-            ui_text_size: rems(0.875),
-            ui_small_text_size: rems(0.6875),
-
-            page_width: rems(44.25),
-            page_padding: rems(3.),
-            page_bottom: rems(17.5),
-
-            block_gap: rems(1.25),
-            section_gap: rems(1.5),
-            indent_width: rems(1.5),
-            marker_width: rems(1.5),
-            block_padding: rems(1.),
-
-            radius_sm: theme.radius / 2.,
-            radius: theme.radius,
-            radius_lg: theme.radius_lg,
-
-            input_pad_x: rems(0.625),
-            input_pad_y: rems(0.5),
-            max_input_inset: rems(4.),
-
-            code_background: {
-                let mut color = theme.muted;
-                color.a = if dark { 0.55 } else { 0.9 };
-                color
-            },
-            code_foreground: hsl_of(if dark { 0xff8a80 } else { 0xeb5757 }),
-            code_block_background: theme.muted.opacity(if dark { 0.45 } else { 0.7 }),
-            quote_bar: theme.border,
-            callout_background: theme.muted.opacity(if dark { 0.45 } else { 0.7 }),
-            table_header_background: theme.muted.opacity(if dark { 0.35 } else { 0.6 }),
-            comment_fill: hsl_of(if dark { 0x4a3a12 } else { 0xfdf0d5 }),
-            comment_accent: hsl_of(if dark { 0xd9a441 } else { 0xd9880f }),
-            text_palette: TextPalette {
-                gray: hsl_of(if dark { 0x9b9a97 } else { 0x787774 }),
-                brown: hsl_of(if dark { 0xba856f } else { 0x9f6b53 }),
-                orange: hsl_of(if dark { 0xc77d48 } else { 0xd9730d }),
-                yellow: hsl_of(if dark { 0xca9849 } else { 0xcb912f }),
-                green: hsl_of(if dark { 0x529e72 } else { 0x448361 }),
-                blue: hsl_of(if dark { 0x5e87c9 } else { 0x337ea9 }),
-                purple: hsl_of(if dark { 0x9d68d3 } else { 0x9065b0 }),
-                pink: hsl_of(if dark { 0xd15796 } else { 0xc14c8a }),
-                red: hsl_of(if dark { 0xdf5452 } else { 0xd44c47 }),
-            },
-            highlight_palette: HighlightPalette {
-                yellow: hsl_of(if dark { 0x5c4d1a } else { 0xfef3c0 }),
-                green: hsl_of(if dark { 0x1f4a33 } else { 0xd3f0e0 }),
-                blue: hsl_of(if dark { 0x1e3a5c } else { 0xd3e5ef }),
-                purple: hsl_of(if dark { 0x3f2b56 } else { 0xe8deee }),
-                pink: hsl_of(if dark { 0x522038 } else { 0xf5e0e9 }),
-                red: hsl_of(if dark { 0x5c2323 } else { 0xfbe4e4 }),
-                gray: hsl_of(if dark { 0x3a3a3a } else { 0xe3e2e0 }),
-            },
-        }
-    }
-
-    /// `n` times the base size — the editor's `rem`.
-    pub fn rems(&self, n: f32) -> Pixels {
-        self.rem * n
-    }
-
-    /// How a heading of `level` is set. Levels below one and above the table
-    /// clamp to its ends.
-    pub fn heading(&self, level: u8) -> HeadingStyle {
-        let ix = (level.max(1) as usize - 1).min(self.headings.len() - 1);
-        self.headings[ix]
-    }
-
-    /// The wash a highlight mark of this colour paints.
-    pub fn highlight_fill(&self, color: Option<HighlightColor>) -> Hsla {
-        let palette = &self.highlight_palette;
-        match color.unwrap_or(HighlightColor::Yellow) {
-            HighlightColor::Yellow => palette.yellow,
-            HighlightColor::Green => palette.green,
-            HighlightColor::Blue => palette.blue,
-            HighlightColor::Purple => palette.purple,
-            HighlightColor::Pink => palette.pink,
-            HighlightColor::Red => palette.red,
-            HighlightColor::Gray => palette.gray,
-        }
-    }
-
-    /// The colour a text mark paints; `Default` keeps the block's own colour.
-    pub fn text_color(&self, color: TextColor) -> Option<Hsla> {
-        let palette = &self.text_palette;
-        Some(match color {
-            TextColor::Default => return None,
-            TextColor::Gray => palette.gray,
-            TextColor::Brown => palette.brown,
-            TextColor::Orange => palette.orange,
-            TextColor::Yellow => palette.yellow,
-            TextColor::Green => palette.green,
-            TextColor::Blue => palette.blue,
-            TextColor::Purple => palette.purple,
-            TextColor::Pink => palette.pink,
-            TextColor::Red => palette.red,
-        })
-    }
-
-    // ------------------------------------------------------------- the global
-
-    /// Install the tokens, derived from the theme the application has set.
-    pub fn init(cx: &mut App) {
-        let tokens = Rc::new(EditorTheme::derive(cx.theme()));
-        cx.set_global(EditorThemeGlobal {
-            tokens,
-            customize: None,
-        });
-    }
-
-    /// The tokens in force.
-    pub fn global(cx: &App) -> &EditorTheme {
-        &cx.global::<EditorThemeGlobal>().tokens
-    }
-
-    /// The tokens in force, to hold on to past the borrow of `cx` — what a
-    /// block's render context carries.
-    pub fn shared(cx: &App) -> Rc<EditorTheme> {
-        cx.global::<EditorThemeGlobal>().tokens.clone()
-    }
-
-    /// Change the tokens. The closure is kept and re-applied on top of the
-    /// freshly derived values whenever the `gpui-kit` theme changes, so a
-    /// customized editor stays customized across light, dark and zoom.
-    pub fn customize(cx: &mut App, customize: impl Fn(&mut EditorTheme, &Theme) + 'static) {
-        if !cx.has_global::<EditorThemeGlobal>() {
-            Self::init(cx);
-        }
-        let customize = Rc::new(customize);
-        cx.global_mut::<EditorThemeGlobal>().customize = Some(customize);
-        Self::refresh(cx);
-    }
-
-    /// Derive the tokens again, keeping any customization.
-    pub fn refresh(cx: &mut App) {
-        if !cx.has_global::<EditorThemeGlobal>() {
-            return Self::init(cx);
-        }
-        let mut tokens = EditorTheme::derive(cx.theme());
-        let customize = cx.global::<EditorThemeGlobal>().customize.clone();
-        if let Some(customize) = customize {
-            customize(&mut tokens, cx.theme());
-        }
-        cx.global_mut::<EditorThemeGlobal>().tokens = Rc::new(tokens);
-    }
-}
-
-/// Read the editor's tokens the way `cx.theme()` reads the framework's.
-pub trait ActiveEditorTheme {
-    fn editor_theme(&self) -> &EditorTheme;
-}
-
-impl ActiveEditorTheme for App {
-    fn editor_theme(&self) -> &EditorTheme {
-        EditorTheme::global(self)
-    }
-}
-
-impl<T: 'static> ActiveEditorTheme for gpui_kit::Context<'_, T> {
-    fn editor_theme(&self) -> &EditorTheme {
-        EditorTheme::global(self)
-    }
-}
-
-/// What an application hands [`EditorTheme::customize`]: the freshly derived
-/// tokens to change, and the framework theme they came from.
-type Customization = Rc<dyn Fn(&mut EditorTheme, &Theme)>;
-
-struct EditorThemeGlobal {
-    tokens: Rc<EditorTheme>,
-    customize: Option<Customization>,
-}
-
-impl Global for EditorThemeGlobal {}
-
-/// A palette value. Raw colours belong in a theme definition, which is what
-/// this file is; everywhere else reads them from here by name.
-fn hsl_of(rgb: u32) -> Hsla {
-    gpui_kit::rgb(rgb).into()
-}
-
-/// Slack added when a text area turns out to be shorter than its text.
-///
-/// This is a device-pixel allowance, not a design value: the text area is
-/// snapped to whole device pixels, so a correction of exactly the shortfall
-/// can land a hair short again. It does not scale with the base size.
-pub const INPUT_INSET_SLACK: Pixels = px(2.);
-
-// ------------------------------------------------------- appearance actions
-
-gpui_kit::actions!(
-    riffly_appearance,
-    [
-        /// Switch between the light and dark palettes.
-        ToggleAppearance,
-        /// Set the document in a larger size.
-        ZoomIn,
-        /// Set the document in a smaller size.
-        ZoomOut,
-        /// Put the document back to its default size.
-        ZoomReset,
-    ]
-);
-
-/// Base text sizes the zoom actions step through, in logical pixels.
-pub const ZOOM_STEPS: &[f32] = &[13., 14., 16., 18., 20., 24., 28.];
-
-/// The size a document is set in when nothing has changed it.
-pub const DEFAULT_TEXT_SIZE: f32 = 16.;
-
-/// Install the appearance actions and their keys.
-///
-/// Optional: an application that owns its own appearance menu can leave this
-/// out and call [`set_base_size`] and `Theme::change` itself. What it cannot
-/// leave out is that the editor follows both, which it does by deriving its
-/// tokens from the theme.
-pub fn init_appearance_actions(cx: &mut App) {
-    cx.bind_keys([
-        gpui_kit::KeyBinding::new("secondary-shift-l", ToggleAppearance, None),
-        gpui_kit::KeyBinding::new("secondary-=", ZoomIn, None),
-        gpui_kit::KeyBinding::new("secondary-+", ZoomIn, None),
-        gpui_kit::KeyBinding::new("secondary--", ZoomOut, None),
-        gpui_kit::KeyBinding::new("secondary-0", ZoomReset, None),
-    ]);
-    cx.on_action(|_: &ToggleAppearance, cx| toggle_appearance(cx));
-    cx.on_action(|_: &ZoomIn, cx| zoom(1, cx));
-    cx.on_action(|_: &ZoomOut, cx| zoom(-1, cx));
-    cx.on_action(|_: &ZoomReset, cx| set_base_size(DEFAULT_TEXT_SIZE, cx));
-}
-
-/// Swap the palette, keeping the size the reader chose.
-pub fn toggle_appearance(cx: &mut App) {
-    use gpui_kit::component::ThemeMode;
-    let next = if cx.theme().mode.is_dark() {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    };
-    let size = cx.theme().font_size;
-    Theme::change(next, None, cx);
-    cx.global_mut::<Theme>().font_size = size;
-    EditorTheme::refresh(cx);
-    cx.refresh_windows();
-}
-
-/// Set the base size every metric in the document is a multiple of.
-pub fn set_base_size(size: f32, cx: &mut App) {
-    cx.global_mut::<Theme>().font_size = px(size);
-    EditorTheme::refresh(cx);
-    cx.refresh_windows();
-}
-
-/// Step the base size along [`ZOOM_STEPS`].
-pub fn zoom(step: isize, cx: &mut App) {
-    let current = f32::from(cx.theme().font_size);
-    let nearest = ZOOM_STEPS
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            (*a - current)
-                .abs()
-                .total_cmp(&(*b - current).abs())
-        })
-        .map(|(ix, _)| ix as isize)
-        .unwrap_or(2);
-    let next = (nearest + step).clamp(0, ZOOM_STEPS.len() as isize - 1) as usize;
-    set_base_size(ZOOM_STEPS[next], cx);
-}
-
-// ----------------------------------------------------------- template palette
-
-/// A colour theme Riffly ships: a light side and a dark side, which the
-/// appearance switch moves between.
+/// One of the colour themes the app offers.
 pub struct ColorTheme {
-    /// What the settings remember it by.
     pub id: &'static str,
     pub name: &'static str,
     source: &'static str,
 }
 
-/// Riffly's own (white and warm grays, one blue accent) and four well-known
-/// themes, drawn by `tools/make_themes.py` from the colours they publish.
-pub const COLOR_THEMES: &[ColorTheme] = &[
+pub static COLOR_THEMES: &[ColorTheme] = &[
     ColorTheme {
         id: "riffly",
         name: "Riffly",
@@ -501,105 +55,289 @@ pub const COLOR_THEMES: &[ColorTheme] = &[
     },
 ];
 
-/// The theme the settings name, or Riffly's own.
+/// The theme of that id, or Riffly's own for one this version does not know.
 pub fn color_theme(id: &str) -> &'static ColorTheme {
-    COLOR_THEMES
-        .iter()
-        .find(|theme| theme.id == id)
-        .unwrap_or(&COLOR_THEMES[0])
+    COLOR_THEMES.iter().find(|theme| theme.id == id).unwrap_or(&COLOR_THEMES[0])
 }
 
-/// Set the editor's document colours to Riffly's own palette.
+/// Whose document colours are in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Palette {
+    /// No theme applied: the component library's own look.
+    #[default]
+    Kit,
+    Riffly,
+    /// One of the other themes, whose muted colour stands in for surfaces.
+    Other,
+}
+
+impl Global for Palette {}
+
+/// Everything the page is drawn with that the component theme does not say.
+#[derive(Clone, Debug)]
+pub struct EditorTheme {
+    /// The body text size; every other size is a multiple of it.
+    pub base: Pixels,
+    pub radius: Pixels,
+    pub ui_text_size: Pixels,
+    pub font: SharedString,
+    pub mono_font: SharedString,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub background: Hsla,
+    pub border: Hsla,
+    pub selection: Hsla,
+    pub caret: Hsla,
+    pub accent: Hsla,
+    pub link: Hsla,
+    pub code_text: Hsla,
+    pub code_fill: Hsla,
+    pub code_block: Hsla,
+    pub callout: Hsla,
+    pub table_header: Hsla,
+    pub quote_bar: Hsla,
+    pub comment_fill: Hsla,
+    pub comment_line: Hsla,
+    /// Changes with every rebuild, so a kept layout knows it is out of date.
+    pub(super) version: usize,
+    dark: bool,
+    palette: Palette,
+}
+
+impl Global for EditorTheme {}
+
+impl EditorTheme {
+    /// `count` times the body text size.
+    pub fn rems(&self, count: f32) -> Pixels {
+        self.base * count
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    pub fn text_color(&self, color: TextColor) -> Hsla {
+        let kit = self.palette == Palette::Kit;
+        let (light, dark) = match color {
+            TextColor::Default => return self.text,
+            TextColor::Gray => (0x787774, if kit { 0x9b9a97 } else { 0x9b9b9b }),
+            TextColor::Brown => (0x9f6b53, 0xba856f),
+            TextColor::Orange => (0xd9730d, 0xc77d48),
+            TextColor::Yellow => (0xcb912f, 0xca9849),
+            TextColor::Green => (0x448361, 0x529e72),
+            TextColor::Blue => (0x337ea9, if kit { 0x5e87c9 } else { 0x379ad3 }),
+            TextColor::Purple => (0x9065b0, 0x9d68d3),
+            TextColor::Pink => (0xc14c8a, 0xd15796),
+            TextColor::Red => (0xd44c47, 0xdf5452),
+        };
+        pick(self.dark, light, dark)
+    }
+
+    pub fn highlight(&self, color: HighlightColor) -> Hsla {
+        let (light, dark) = if self.palette == Palette::Kit {
+            match color {
+                HighlightColor::Gray => (0xe3e2e0, 0x3a3a3a),
+                HighlightColor::Yellow => (0xfef3c0, 0x5c4d1a),
+                HighlightColor::Green => (0xd3f0e0, 0x1f4a33),
+                HighlightColor::Blue => (0xd3e5ef, 0x1e3a5c),
+                HighlightColor::Purple => (0xe8deee, 0x3f2b56),
+                HighlightColor::Pink => (0xf5e0e9, 0x522038),
+                HighlightColor::Red => (0xfbe4e4, 0x5c2323),
+            }
+        } else {
+            match color {
+                HighlightColor::Gray => (0xf1f1ef, 0x2f2f2f),
+                HighlightColor::Yellow => (0xfbf3db, 0x564328),
+                HighlightColor::Green => (0xedf3ec, 0x243d30),
+                HighlightColor::Blue => (0xe7f3f8, 0x143a4e),
+                HighlightColor::Purple => (0xf6f3f9, 0x3c2d49),
+                HighlightColor::Pink => (0xfaf1f5, 0x4e2c3c),
+                HighlightColor::Red => (0xfdebec, 0x522e2a),
+            }
+        };
+        pick(self.dark, light, dark)
+    }
+
+    fn build(theme: &Theme, palette: Palette, version: usize) -> Self {
+        let dark = theme.is_dark();
+        let muted = theme.muted;
+        let (code_text, code_fill, code_block, callout, table_header) = match palette {
+            Palette::Kit => {
+                let surface = muted.opacity(if dark { 0.45 } else { 0.7 });
+                let header = muted.opacity(if dark { 0.35 } else { 0.6 });
+                (pick(dark, 0xeb5757, 0xff8a80), muted, surface, surface, header)
+            }
+            Palette::Riffly => (
+                pick(dark, 0xeb5757, 0xff7369),
+                pick(dark, 0x878378, 0x878378).opacity(if dark { 0.2 } else { 0.15 }),
+                pick(dark, 0xf7f6f3, 0x202020),
+                pick(dark, 0xf1f1ef, 0x252525),
+                pick(dark, 0xf7f6f3, 0x202020),
+            ),
+            Palette::Other => (theme.foreground, muted, muted, muted, muted),
+        };
+        Self {
+            base: theme.font_size,
+            radius: theme.radius,
+            ui_text_size: theme.font_size * 0.875,
+            font: theme.font_family.clone(),
+            mono_font: theme.mono_font_family.clone(),
+            text: theme.foreground,
+            muted: theme.muted_foreground,
+            background: theme.background,
+            border: theme.border,
+            selection: theme.selection,
+            caret: theme.caret,
+            accent: theme.accent,
+            link: theme.link,
+            code_text,
+            code_fill,
+            code_block,
+            callout,
+            table_header,
+            quote_bar: match palette {
+                Palette::Kit => theme.border,
+                _ => theme.foreground.opacity(0.85),
+            },
+            comment_fill: pick(dark, 0xfdf0d5, 0x4a3a12),
+            comment_line: pick(dark, 0xd9880f, 0xd9a441),
+            version,
+            dark,
+            palette,
+        }
+    }
+}
+
+fn pick(dark: bool, on_light: u32, on_dark: u32) -> Hsla {
+    rgb(if dark { on_dark } else { on_light }).into()
+}
+
+pub trait ActiveEditorTheme {
+    fn editor_theme(&self) -> &EditorTheme;
+}
+
+impl ActiveEditorTheme for App {
+    fn editor_theme(&self) -> &EditorTheme {
+        self.global::<EditorTheme>()
+    }
+}
+
+pub(super) fn init(cx: &mut App) {
+    if !cx.has_global::<Palette>() {
+        cx.set_global(Palette::default());
+    }
+    rebuild(cx);
+    // Whoever changes the component theme (the app, a test, the system's
+    // light/dark switch) changes the page with it.
+    cx.observe_global::<Theme>(rebuild).detach();
+}
+
+fn rebuild(cx: &mut App) {
+    let version = cx.try_global::<EditorTheme>().map_or(0, |theme| theme.version + 1);
+    let theme = EditorTheme::build(Theme::global(cx), *cx.global::<Palette>(), version);
+    cx.set_global(theme);
+}
+
+/// Give both the light and the dark side the colours of that theme. Which of
+/// the two shows, and the text size, stay as they are.
+pub fn apply_color_theme(id: &str, cx: &mut App) -> anyhow::Result<()> {
+    let chosen = color_theme(id);
+    let set: ThemeSet = serde_json::from_str(chosen.source)
+        .with_context(|| format!("reading the colour theme {}", chosen.id))?;
+    let mut light = None;
+    let mut dark = None;
+    for config in set.themes {
+        let side = if config.mode.is_dark() { &mut dark } else { &mut light };
+        side.get_or_insert(config);
+    }
+    let light = light.with_context(|| format!("{} has no light side", chosen.id))?;
+    let dark = dark.with_context(|| format!("{} has no dark side", chosen.id))?;
+
+    let size = Theme::global(cx).font_size;
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = Rc::new(light);
+    theme.dark_theme = Rc::new(dark);
+    let mode = theme.mode;
+    cx.set_global(if chosen.id == "riffly" { Palette::Riffly } else { Palette::Other });
+    set_text_size(size, cx);
+    Theme::change(mode, None, cx);
+    rebuild(cx);
+    cx.refresh_windows();
+    Ok(())
+}
+
+/// Riffly's own colours.
 pub fn apply_template_palette(cx: &mut App) -> anyhow::Result<()> {
     apply_color_theme("riffly", cx)
 }
 
-/// Install a colour theme as the framework theme's light and dark sides,
-/// keeping the current appearance and text size, and set the editor's own
-/// colours (code, callouts, marks) to go with it.
-///
-/// It becomes the application's theme, not a coat of paint over the
-/// framework's, so switching appearance keeps it.
-pub fn apply_color_theme(id: &str, cx: &mut App) -> anyhow::Result<()> {
-    use gpui_kit::component::ThemeMode;
-    use std::rc::Rc as StdRc;
-
-    let chosen = color_theme(id);
-    let set: gpui_kit::component::ThemeSet = serde_json::from_str(chosen.source)?;
-    let (mut light, mut dark) = (None, None);
-    for config in set.themes {
-        if config.mode.is_dark() {
-            dark = Some(StdRc::new(config));
-        } else {
-            light = Some(StdRc::new(config));
-        }
-    }
-    let (Some(light), Some(dark)) = (light, dark) else {
-        anyhow::bail!("the {} theme needs a light and a dark side", chosen.name);
-    };
-
-    let mode = cx.theme().mode;
-    {
-        let theme = Theme::global_mut(cx);
-        theme.light_theme = light;
-        theme.dark_theme = dark;
-    }
-    let size = cx.theme().font_size;
+/// Switch between light and dark.
+pub fn toggle_appearance(cx: &mut App) {
+    let mode = if Theme::global(cx).is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
+    let size = Theme::global(cx).font_size;
+    set_text_size(size, cx);
     Theme::change(mode, None, cx);
-    cx.global_mut::<Theme>().font_size = size;
-
-    let own = chosen.id == "riffly";
-    EditorTheme::customize(cx, move |theme, kit| {
-        let dark = kit.mode == ThemeMode::Dark;
-        // The text and highlight palettes: warm, muted colours that stay
-        // legible on every page; see docs/research/tiptap-template-spec.md §2.
-        theme.text_palette = TextPalette {
-            gray: hsl_of(if dark { 0x9b9b9b } else { 0x787774 }),
-            brown: hsl_of(if dark { 0xba856f } else { 0x9f6b53 }),
-            orange: hsl_of(if dark { 0xc77d48 } else { 0xd9730d }),
-            yellow: hsl_of(if dark { 0xca9849 } else { 0xcb912f }),
-            green: hsl_of(if dark { 0x529e72 } else { 0x448361 }),
-            blue: hsl_of(if dark { 0x379ad3 } else { 0x337ea9 }),
-            purple: hsl_of(if dark { 0x9d68d3 } else { 0x9065b0 }),
-            pink: hsl_of(if dark { 0xd15796 } else { 0xc14c8a }),
-            red: hsl_of(if dark { 0xdf5452 } else { 0xd44c47 }),
-        };
-        // The background (highlight) colours, by palette name.
-        theme.highlight_palette = HighlightPalette {
-            yellow: hsl_of(if dark { 0x564328 } else { 0xfbf3db }),
-            green: hsl_of(if dark { 0x243d30 } else { 0xedf3ec }),
-            blue: hsl_of(if dark { 0x143a4e } else { 0xe7f3f8 }),
-            purple: hsl_of(if dark { 0x3c2d49 } else { 0xf6f3f9 }),
-            pink: hsl_of(if dark { 0x4e2c3c } else { 0xfaf1f5 }),
-            red: hsl_of(if dark { 0x522e2a } else { 0xfdebec }),
-            gray: hsl_of(if dark { 0x2f2f2f } else { 0xf1f1ef }),
-        };
-        theme.quote_bar = kit.foreground.opacity(0.85);
-        if own {
-            // Inline code is red text on a warm gray wash. Code blocks,
-            // callouts and table headers sit on its warm off-white (or the
-            // lifted dark gray), never a tinted one.
-            theme.code_background = hsla_of(0x878378, if dark { 0.2 } else { 0.15 });
-            theme.code_foreground = hsl_of(if dark { 0xff7369 } else { 0xeb5757 });
-            theme.code_block_background = hsl_of(if dark { 0x202020 } else { 0xf7f6f3 });
-            theme.callout_background = hsl_of(if dark { 0x252525 } else { 0xf1f1ef });
-            theme.table_header_background = hsl_of(if dark { 0x202020 } else { 0xf7f6f3 });
-        } else {
-            // Other themes: code and callouts sit on the theme's own muted
-            // surface, so their tint (Nord's blue, Solarized's cream) carries.
-            theme.code_background = kit.muted;
-            theme.code_foreground = kit.foreground;
-            theme.code_block_background = kit.muted;
-            theme.callout_background = kit.muted;
-            theme.table_header_background = kit.muted;
-        }
-    });
-    Ok(())
+    cx.refresh_windows();
 }
 
-/// A palette value with an alpha, for the template's translucent ramps.
-fn hsla_of(rgb: u32, alpha: f32) -> Hsla {
-    let mut color: Hsla = gpui_kit::rgb(rgb).into();
-    color.a = alpha;
-    color
+/// Set the text size everything is measured in.
+///
+/// It goes into both sides' configuration too: changing between light and
+/// dark applies the configuration again, and would bring the old size back.
+pub fn set_text_size(size: Pixels, cx: &mut App) {
+    cx.update_global::<Theme, _>(|theme, _| {
+        theme.font_size = size;
+        Rc::make_mut(&mut theme.light_theme).font_size = Some(size.into());
+        Rc::make_mut(&mut theme.dark_theme).font_size = Some(size.into());
+    });
+    Theme::sync_base(cx);
+    cx.refresh_windows();
+}
+
+/// The step `by` places from the one nearest to `size`.
+fn zoomed(size: f32, by: isize) -> f32 {
+    let nearest = (0..ZOOM_STEPS.len())
+        .min_by(|a, b| (ZOOM_STEPS[*a] - size).abs().total_cmp(&(ZOOM_STEPS[*b] - size).abs()))
+        .unwrap_or(0);
+    ZOOM_STEPS[nearest.saturating_add_signed(by).min(ZOOM_STEPS.len() - 1)]
+}
+
+fn zoom(by: isize, cx: &mut App) {
+    let size = zoomed(Theme::global(cx).font_size.into(), by);
+    set_text_size(px(size), cx);
+}
+
+/// Light/dark and the text size work wherever the focus is.
+pub fn init_appearance_actions(cx: &mut App) {
+    cx.on_action(|_: &ToggleAppearance, cx| toggle_appearance(cx));
+    cx.on_action(|_: &ZoomIn, cx| zoom(1, cx));
+    cx.on_action(|_: &ZoomOut, cx| zoom(-1, cx));
+    cx.on_action(|_: &ZoomReset, cx| set_text_size(px(DEFAULT_SIZE), cx));
+    cx.bind_keys([
+        KeyBinding::new("secondary-shift-l", ToggleAppearance, None),
+        KeyBinding::new("secondary-=", ZoomIn, None),
+        KeyBinding::new("secondary-+", ZoomIn, None),
+        KeyBinding::new("secondary--", ZoomOut, None),
+        KeyBinding::new("secondary-0", ZoomReset, None),
+    ]);
+}
+
+/// The soft shadow under anything floating over the page.
+pub(super) fn shadow_color(dark: bool) -> Hsla {
+    black().opacity(if dark { 0.4 } else { 0.12 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zooming_walks_the_steps_and_stops_at_the_ends() {
+        assert_eq!(zoomed(16., 1), 18.);
+        assert_eq!(zoomed(16., -1), 14.);
+        assert_eq!(zoomed(28., 1), 28.);
+        assert_eq!(zoomed(13., -1), 13.);
+        // A size set by hand goes on from the step nearest to it.
+        assert_eq!(zoomed(17.2, 1), 20.);
+    }
 }

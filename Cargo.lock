@@ -6387,7 +6387,6 @@ dependencies = [
  "gpui-kit",
  "image",
  "raw-window-handle",
- "regex",
  "scraper",
  "serde",
  "serde_json",

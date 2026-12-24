@@ -3,11 +3,10 @@ name = "riffly"
 version = "0.1.5"
 edition = "2024"
 publish = false
-description = "Riffly: a block editor for quickly reading, reviewing and fixing markdown, built on GPUI"
 license = "MIT"
+description = "Riffly: a block editor for quickly reading, reviewing and fixing markdown, built on GPUI"
 repository = "https://github.com/inoue0907/riffly"
 keywords = ["gpui", "editor", "markdown", "review", "rich-text"]
-categories = ["gui", "text-editors"]
 
 [lib]
 name = "riffly"
@@ -24,7 +23,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
 unicode-segmentation = "1"
-regex = "1.13.1"
 scraper = "0.29.0"
 async-channel = "2.5.0"
 # Video in a document: base64 `data:` URLs, and frames handed to GPUI.
@@ -60,11 +58,10 @@ wry = "0.57"
 [dev-dependencies]
 gpui-kit = { version = "0.6.1", features = ["test-support"] }
 
-[profile.dev]
-opt-level = 1
-
+# Shaping and rasterising text is unusably slow unoptimised, so a debug build
+# optimises what it depends on and leaves Riffly itself quick to compile.
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 3
 
 # What the Release workflow ships: smaller and faster, symbols stripped.
 [profile.release]

@@ -1,2392 +1,1306 @@
-//! Test drive of the basics: typing, splitting, joining, navigation, lists,
-//! markdown rules, marks and the slash menu — all through the real UI.
+//! The editor driven through a real window, page by page of `docs/editor`:
+//! keys, input methods, the pointer, menus, comments and what is on screen.
 
-use gpui_kit::component::{Root, Theme, ThemeMode};
+use std::ops::Range;
+
+use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, px, size};
-use riffly::editor::block::{BlockContent, BlockId};
-use riffly::editor::{self, CellPosition, EditorTheme, MarkKind, RifflyEditor, types};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    EntityInputHandler as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollDelta, TestAppContext, Window, point, px, size,
+};
+use riffly::editor::block::types::{
+    BULLET_LIST, CALLOUT, CODE_BLOCK, HEADING, HORIZONTAL_RULE, IMAGE, ORDERED_LIST, PARAGRAPH,
+    TABLE, TASK_LIST, TOGGLE,
+};
+use riffly::editor::block::{BlockAttrs, BlockContent, table_content};
+use riffly::editor::mark::MarkKind;
+use riffly::editor::theme::{self, ActiveEditorTheme as _, ZoomIn, ZoomOut, ZoomReset};
+use riffly::editor::{self, RifflyEditor, html, markdown};
 
 struct Harness {
     editor: Entity<RifflyEditor>,
     window: AnyWindowHandle,
 }
 
-fn setup(cx: &mut TestAppContext) -> Harness {
+fn open_sized(
+    cx: &mut TestAppContext,
+    content: Vec<BlockContent>,
+    width: f32,
+    height: f32,
+) -> Harness {
     cx.update(gpui_kit::init);
     cx.update(editor::init);
-
     let mut editor = None;
-    let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
-        let view = cx.new(|cx| RifflyEditor::new(window, cx));
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let view = cx.new(|cx| RifflyEditor::with_content(content, window, cx));
         editor = Some(view.clone());
         Root::new(view, window, cx)
     });
-
-    let harness = Harness {
-        editor: editor.unwrap(),
-        window: handle.into(),
-    };
-    harness.focus_first(cx);
+    let harness = Harness { editor: editor.unwrap(), window: handle.into() };
+    harness.edit(cx, |editor, window, cx| editor.focus_document(window, cx));
     harness
 }
 
+fn open(cx: &mut TestAppContext, source: &str) -> Harness {
+    open_sized(cx, markdown::parse(source), 1100., 800.)
+}
+
+fn empty(cx: &mut TestAppContext) -> Harness {
+    open_sized(cx, vec![BlockContent::paragraph("")], 1100., 800.)
+}
+
 impl Harness {
-    /// Run `f` inside the window, with a frame rendered first.
     fn ui<R>(
         &self,
         cx: &mut TestAppContext,
-        f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> R,
+        f: impl FnOnce(&Entity<RifflyEditor>, &mut Window, &mut App) -> R,
     ) -> R {
+        let editor = self.editor.clone();
         let result = cx
             .update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
-                let result = f(window, cx);
-                // A frame after the interaction delivers focus changes.
+                let result = f(&editor, window, cx);
                 window.render_frame(cx);
                 result
             })
             .unwrap();
-        // Deferred work — focus moves, overlays — lands before the next step.
         cx.run_until_parked();
+        // Focus given back in an effect is drawn a frame later.
+        cx.update_window(self.window, |_, window, cx| window.render_frame(cx)).unwrap();
         result
     }
 
-    fn focus_first(&self, cx: &mut TestAppContext) {
-        self.ui(cx, |window, cx| {
-            window.click(("block", 1usize), cx);
-        });
+    fn edit<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut RifflyEditor, &mut Window, &mut Context<RifflyEditor>) -> R,
+    ) -> R {
+        self.ui(cx, |editor, window, cx| editor.update(cx, |editor, cx| f(editor, window, cx)))
     }
 
-    /// Type the way a person does: one character at a time, so input rules
-    /// and the slash menu see each keystroke.
-    fn type_text(&self, text: &str, cx: &mut TestAppContext) {
-        for ch in text.chars() {
-            let ch = ch.to_string();
-            self.ui(cx, |window, cx| window.input(&ch, cx));
+    fn read<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&RifflyEditor) -> R) -> R {
+        self.editor.read_with(cx, |editor, _| f(editor))
+    }
+
+    fn press(&self, cx: &mut TestAppContext, keys: &str) {
+        for key in keys.split(' ') {
+            self.ui(cx, |_, window, cx| window.press(key, cx));
         }
     }
 
-    /// Open the command menu from the keyboard and filter it by `query`.
-    fn slash(&self, query: &str, cx: &mut TestAppContext) {
-        self.press("secondary-/", cx);
-        self.type_text(query, cx);
+    fn write(&self, cx: &mut TestAppContext, text: &str) {
+        self.ui(cx, |_, window, cx| window.input(text, cx));
     }
 
-    fn press(&self, key: &str, cx: &mut TestAppContext) {
-        self.ui(cx, |window, cx| window.press(key, cx));
+    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.ui(cx, |_, window, cx| window.click(id, cx));
+    }
+
+    fn shown(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
+        self.ui(cx, |_, window, _| window.try_find(id).is_some())
+    }
+
+    fn select(&self, cx: &mut TestAppContext, ix: usize, range: Range<usize>) {
+        self.edit(cx, |editor, window, cx| editor.select_text_in_block(ix, range, window, cx));
+    }
+
+    fn caret_to(&self, cx: &mut TestAppContext, ix: usize, offset: usize) {
+        self.select(cx, ix, offset..offset);
+    }
+
+    fn markdown(&self, cx: &mut TestAppContext) -> String {
+        self.editor.read_with(cx, |editor, cx| editor.to_markdown(cx))
     }
 
     fn texts(&self, cx: &mut TestAppContext) -> Vec<String> {
-        cx.update(|cx| {
-            self.editor
-                .read(cx)
-                .content()
-                .into_iter()
-                .map(|block| block.text)
-                .collect()
-        })
+        self.read(cx, |editor| editor.page().blocks().iter().map(|b| b.text.clone()).collect())
     }
 
     fn types(&self, cx: &mut TestAppContext) -> Vec<String> {
-        cx.update(|cx| {
-            self.editor
-                .read(cx)
-                .content()
-                .into_iter()
-                .map(|block| block.ty.to_string())
-                .collect()
+        self.read(cx, |editor| editor.page().blocks().iter().map(|b| b.ty.to_string()).collect())
+    }
+
+    /// Paragraph and offset of the moving end of the selection.
+    fn head(&self, cx: &mut TestAppContext) -> (usize, usize) {
+        self.read(cx, |editor| (editor.page().head().block, editor.page().head().offset))
+    }
+
+    fn anchor(&self, cx: &mut TestAppContext) -> (usize, usize) {
+        self.read(cx, |editor| {
+            let anchor = editor.page().selection().anchor;
+            (anchor.block, anchor.offset)
         })
     }
 
-    fn indents(&self, cx: &mut TestAppContext) -> Vec<usize> {
-        cx.update(|cx| {
-            self.editor
-                .read(cx)
-                .content()
-                .into_iter()
-                .map(|block| block.indent)
-                .collect()
-        })
+    fn caret(&self, cx: &mut TestAppContext) -> Bounds<Pixels> {
+        self.ui(cx, |_, _, _| {});
+        self.read(cx, |editor| editor.caret()).expect("the caret is laid out")
     }
 
-    /// (block index, caret offset) of the focused block.
-    fn caret(&self, cx: &mut TestAppContext) -> Option<(usize, usize)> {
-        cx.update(|cx| {
-            let editor = self.editor.read(cx);
-            let id = editor.focused_id()?;
-            let ix = editor.index_of(id)?;
-            let offset = editor.caret_offset(id, cx)?;
-            Some((ix, offset))
-        })
+    /// The middle of the caret's place before a character.
+    fn spot(&self, cx: &mut TestAppContext, ix: usize, offset: usize) -> Point<Pixels> {
+        self.caret_to(cx, ix, offset);
+        let caret = self.caret(cx);
+        point(caret.left() + px(0.5), caret.center().y)
     }
-}
 
-#[gpui_kit::test]
-fn types_text_into_the_first_block(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("Hello editor", cx);
-    assert_eq!(harness.texts(cx), vec!["Hello editor"]);
-}
-
-#[gpui_kit::test]
-fn enter_splits_a_block_at_the_caret(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("Hello world", cx);
-    harness.press("left", cx);
-    harness.press("left", cx);
-    harness.press("left", cx);
-    harness.press("left", cx);
-    harness.press("left", cx);
-    harness.press("enter", cx);
-
-    assert_eq!(harness.texts(cx), vec!["Hello ", "world"]);
-    assert_eq!(harness.caret(cx), Some((1, 0)));
-}
-
-#[gpui_kit::test]
-fn backspace_at_the_start_joins_with_the_previous_block(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("first", cx);
-    harness.press("enter", cx);
-    harness.type_text("second", cx);
-    assert_eq!(harness.texts(cx), vec!["first", "second"]);
-
-    for _ in 0..6 {
-        harness.press("left", cx);
+    fn block(&self, cx: &mut TestAppContext, ix: usize) -> Bounds<Pixels> {
+        self.read(cx, |editor| editor.block_bounds(ix)).expect("the block is laid out")
     }
-    harness.press("backspace", cx);
 
-    assert_eq!(harness.texts(cx), vec!["firstsecond"]);
-    assert_eq!(harness.caret(cx), Some((0, 5)));
-}
+    fn marked(&self, cx: &mut TestAppContext, ix: usize, range: Range<usize>, kind: MarkKind) -> bool {
+        self.read(cx, |editor| editor.page().blocks()[ix].marks.has(&kind, &range))
+    }
 
-#[gpui_kit::test]
-fn arrows_walk_between_blocks(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-
-    harness.press("up", cx);
-    assert_eq!(harness.caret(cx).map(|(ix, _)| ix), Some(0));
-    harness.press("down", cx);
-    assert_eq!(harness.caret(cx).map(|(ix, _)| ix), Some(1));
-
-    // Left at offset 0 crosses to the end of the block above.
-    harness.press("home", cx);
-    harness.press("left", cx);
-    assert_eq!(harness.caret(cx), Some((0, 3)));
-    harness.press("right", cx);
-    assert_eq!(harness.caret(cx), Some((1, 0)));
-}
-
-#[gpui_kit::test]
-fn markdown_rules_create_nodes(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("# Title", cx);
-    assert_eq!(harness.types(cx), vec![types::HEADING]);
-    assert_eq!(harness.texts(cx), vec!["Title"]);
-
-    harness.press("enter", cx);
-    harness.type_text("- item", cx);
-    assert_eq!(
-        harness.types(cx),
-        vec![types::HEADING, types::BULLET_LIST]
-    );
-    assert_eq!(harness.texts(cx)[1], "item");
-
-    harness.press("enter", cx);
-    harness.type_text("1. one", cx);
-    assert_eq!(harness.types(cx)[2], types::ORDERED_LIST);
-
-    harness.press("enter", cx);
-    harness.press("enter", cx);
-    harness.type_text("> quoted", cx);
-    assert_eq!(*harness.types(cx).last().unwrap(), types::BLOCKQUOTE);
-}
-
-#[gpui_kit::test]
-fn enter_continues_a_list_and_an_empty_item_leaves_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("- one", cx);
-    harness.press("enter", cx);
-    assert_eq!(harness.types(cx)[1], types::BULLET_LIST);
-
-    harness.type_text("two", cx);
-    harness.press("enter", cx);
-    harness.press("enter", cx);
-    assert_eq!(*harness.types(cx).last().unwrap(), types::PARAGRAPH);
-}
-
-#[gpui_kit::test]
-fn tab_nests_a_list_item_and_shift_tab_lifts_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("- one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-
-    harness.press("tab", cx);
-    assert_eq!(harness.indents(cx), vec![0, 1]);
-    harness.press("shift-tab", cx);
-    assert_eq!(harness.indents(cx), vec![0, 0]);
-    // The first item has nothing to nest under.
-    harness.press("up", cx);
-    harness.press("tab", cx);
-    assert_eq!(harness.indents(cx), vec![0, 0]);
-}
-
-#[gpui_kit::test]
-fn inline_rules_apply_marks(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("say **bold** now", cx);
-
-    assert_eq!(harness.texts(cx), vec!["say bold now"]);
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let block = &editor.content()[0];
-        assert!(block.marks.has(&riffly::editor::MarkKind::Bold, &(4..8)));
-        assert!(!block.marks.has(&riffly::editor::MarkKind::Bold, &(9..12)));
-    });
-}
-
-#[gpui_kit::test]
-fn the_bold_shortcut_marks_the_selection(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("hello", cx);
-    harness.press("shift-home", cx);
-    harness.press("secondary-b", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.content()[0]
-            .marks
-            .has(&riffly::editor::MarkKind::Bold, &(0..5)));
-    });
-}
-
-#[gpui_kit::test]
-fn the_slash_menu_filters_and_runs_an_item(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("", cx);
-    assert!(cx.update(|cx| harness.editor.read(cx).slash_menu_is_open()));
-
-    harness.type_text("head", cx);
-    let titles = cx.update(|cx| {
-        harness
-            .editor
-            .read(cx)
-            .slash_items(cx)
-            .into_iter()
-            .map(|item| item.title().to_string())
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(
-        titles,
-        vec![
-            "Heading 1".to_string(),
-            "Heading 2".to_string(),
-            "Heading 3".to_string()
-        ]
-    );
-
-    harness.press("down", cx);
-    harness.press("enter", cx);
-
-    assert_eq!(harness.types(cx), vec![types::HEADING]);
-    assert_eq!(harness.texts(cx), vec![""]);
-    assert!(!cx.update(|cx| harness.editor.read(cx).slash_menu_is_open()));
-    cx.update(|cx| assert_eq!(harness.editor.read(cx).content()[0].attrs.level, 2));
-}
-
-#[gpui_kit::test]
-fn escape_closes_the_slash_menu_and_keeps_the_text(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("a ", cx);
-    harness.slash("he", cx);
-    assert!(cx.update(|cx| harness.editor.read(cx).slash_menu_is_open()));
-    harness.press("escape", cx);
-    assert!(!cx.update(|cx| harness.editor.read(cx).slash_menu_is_open()));
-    assert_eq!(harness.texts(cx), vec!["a /he"]);
-}
-
-#[gpui_kit::test]
-fn typing_after_bold_text_continues_the_mark(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("hi", cx);
-    harness.press("shift-home", cx);
-    harness.press("secondary-b", cx);
-    harness.press("end", cx);
-    harness.type_text("!", cx);
-
-    cx.update(|cx| {
-        let block = &harness.editor.read(cx).content()[0];
-        assert!(block.marks.has(&riffly::editor::MarkKind::Bold, &(0..3)));
-    });
-}
-
-#[gpui_kit::test]
-fn typing_after_an_inline_rule_is_plain(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("*it* rest", cx);
-    cx.update(|cx| {
-        let block = &harness.editor.read(cx).content()[0];
-        assert_eq!(block.text, "it rest");
-        assert!(block.marks.has(&riffly::editor::MarkKind::Italic, &(0..2)));
-        assert!(!block.marks.has(&riffly::editor::MarkKind::Italic, &(3..7)));
-    });
-}
-
-#[gpui_kit::test]
-fn a_block_can_be_dragged_below_another(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    assert_eq!(harness.texts(cx), vec!["one", "two"]);
-
-    cx.update(|cx| {
-        harness.editor.clone().update(cx, |editor, cx| {
-            editor.reorder_block(0, 2, cx);
-        })
-    });
-    assert_eq!(harness.texts(cx), vec!["two", "one"]);
-}
-
-#[gpui_kit::test]
-fn a_document_loads_exactly_the_blocks_it_was_given(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(editor::init);
-
-    let content = vec![
-        riffly::editor::block::BlockContent::paragraph("one"),
-        riffly::editor::block::BlockContent::paragraph("two"),
-        riffly::editor::block::BlockContent::paragraph(""),
-    ];
-    let mut view = None;
-    let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
-        let editor = cx.new(|cx| RifflyEditor::with_content(content.clone(), window, cx));
-        view = Some(editor.clone());
-        Root::new(editor, window, cx)
-    });
-    let view = view.unwrap();
-    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
-        .unwrap();
-
-    cx.update(|cx| {
-        let editor = view.read(cx);
-        assert_eq!(
-            editor
-                .content()
-                .into_iter()
-                .map(|block| block.text)
-                .collect::<Vec<_>>(),
-            vec!["one", "two", ""]
-        );
-        assert!(!editor.slash_menu_is_open());
-    });
-}
-
-#[gpui_kit::test]
-fn undo_reverts_typing_and_redo_restores_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("hello", cx);
-    assert_eq!(harness.texts(cx), vec!["hello"]);
-
-    harness.press("secondary-z", cx);
-    assert_eq!(harness.texts(cx), vec![""]);
-
-    assert!(cx.update(|cx| harness.editor.read(cx).focused_id().is_some()), "focus after undo");
-    harness.press("secondary-y", cx);
-    assert_eq!(harness.texts(cx), vec!["hello"]);
-}
-
-#[gpui_kit::test]
-fn undo_reverts_a_split(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one two", cx);
-    harness.press("enter", cx);
-    assert_eq!(harness.texts(cx), vec!["one two", ""]);
-
-    harness.press("secondary-z", cx);
-    assert_eq!(harness.texts(cx), vec!["one two"]);
-}
-
-#[gpui_kit::test]
-fn undo_reverts_a_node_change(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("title", cx);
-    harness.press("secondary-alt-1", cx);
-    assert_eq!(harness.types(cx), vec![types::HEADING]);
-
-    harness.press("secondary-z", cx);
-    assert_eq!(harness.types(cx), vec![types::PARAGRAPH]);
-    assert_eq!(harness.texts(cx), vec!["title"]);
-}
-
-#[gpui_kit::test]
-fn redo_through_the_api(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("hello", cx);
-    cx.update_window(harness.window, |_, window, cx| {
-        harness.editor.clone().update(cx, |editor, cx| editor.undo(window, cx));
-    }).unwrap();
-    assert_eq!(harness.texts(cx), vec![""]);
-    cx.update_window(harness.window, |_, window, cx| {
-        harness.editor.clone().update(cx, |editor, cx| editor.redo(window, cx));
-    }).unwrap();
-    assert_eq!(harness.texts(cx), vec!["hello"]);
-}
-
-#[gpui_kit::test]
-fn clicking_a_block_focuses_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    let (focused, handle_focused) = cx
-        .update_window(harness.window, |_, window, cx| {
-            let editor = harness.editor.read(cx);
-            let id = editor.focused_id();
-            let block = &editor.content();
-            let _ = block;
-            let handle = harness
-                .editor
-                .read(cx)
-                .block_focus_handle(0, cx)
-                .map(|h| h.is_focused(window));
-            (id, handle)
-        })
-        .unwrap();
-    assert_eq!(handle_focused, Some(true), "the input has keyboard focus");
-    assert!(focused.is_some(), "the editor tracks the clicked block");
-}
-
-#[gpui_kit::test]
-fn the_toolbar_appears_over_a_selection(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("select me", cx);
-    assert!(!cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)));
-
-    harness.press("shift-home", cx);
-    assert!(cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)));
-
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("mark-bold", cx);
-    })
-    .unwrap();
-
-    cx.update(|cx| {
-        assert!(harness.editor.read(cx).content()[0]
-            .marks
-            .has(&riffly::editor::MarkKind::Bold, &(0..9)));
-    });
-}
-
-#[gpui_kit::test]
-fn the_link_editor_sets_a_link_on_the_selection(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("tiptap", cx);
-    harness.press("shift-home", cx);
-    harness.press("secondary-shift-k", cx);
-    assert!(cx.update(|cx| harness.editor.read(cx).link_editor_is_open()));
-
-    harness.type_text("tiptap.dev", cx);
-    harness.press("enter", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(!editor.link_editor_is_open());
-        let block = &editor.content()[0];
-        let mark = block
-            .marks
-            .mark_at(
-                &riffly::editor::MarkKind::Link(Default::default()),
-                0,
-            )
-            .expect("link mark");
-        match &mark.kind {
-            riffly::editor::MarkKind::Link(href) => {
-                assert_eq!(href.as_ref(), "https://tiptap.dev")
+    /// Paragraph and text of each comment highlight, in order.
+    fn threads(&self, cx: &mut TestAppContext) -> Vec<(usize, String)> {
+        self.read(cx, |editor| {
+            let mut found = Vec::new();
+            for (ix, block) in editor.page().blocks().iter().enumerate() {
+                for mark in block.marks.iter() {
+                    if matches!(mark.kind, MarkKind::Comment(_)) {
+                        found.push((ix, block.text[mark.range.clone()].to_owned()));
+                    }
+                }
             }
-            other => panic!("unexpected mark {other:?}"),
-        }
-    });
-}
-
-#[gpui_kit::test]
-fn pasted_lines_become_blocks(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.ui(cx, |window, cx| {
-        window.input("# Title\n- one\n- two", cx);
-    });
-
-    assert_eq!(harness.texts(cx), vec!["Title", "one", "two"]);
-    assert_eq!(
-        harness.types(cx),
-        vec![types::HEADING, types::BULLET_LIST, types::BULLET_LIST]
-    );
-}
-
-#[gpui_kit::test]
-fn shift_down_selects_to_the_caret_and_backspace_joins_what_is_left(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("enter", cx);
-    harness.type_text("three", cx);
-    harness.press("up", cx);
-
-    harness.press("shift-down", cx);
-    assert_eq!(
-        cx.update(|cx| harness.editor.read(cx).selected_blocks().len()),
-        2
-    );
-
-    harness.press("backspace", cx);
-    assert_eq!(harness.texts(cx), vec!["one", "twoee"]);
-    assert_eq!(harness.caret(cx), Some((1, 3)));
-}
-
-#[gpui_kit::test]
-fn select_all_takes_the_whole_document_at_once(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-
-    harness.press("secondary-a", cx);
-    assert_eq!(
-        cx.update(|cx| harness.editor.read(cx).selected_blocks().len()),
-        2
-    );
-}
-
-#[gpui_kit::test]
-fn shift_enter_breaks_the_line_inside_a_block(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("shift-enter", cx);
-    harness.type_text("two", cx);
-
-    assert_eq!(harness.texts(cx), vec!["one\ntwo"]);
-}
-
-#[gpui_kit::test]
-fn arrows_move_within_a_wrapped_block_before_leaving_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("first", cx);
-    harness.press("enter", cx);
-    harness.type_text("one", cx);
-    harness.press("shift-enter", cx);
-    harness.type_text("two", cx);
-
-    // The caret is on the second row of the second block: up stays inside it.
-    harness.press("up", cx);
-    assert_eq!(harness.caret(cx).map(|(ix, _)| ix), Some(1));
-    harness.press("up", cx);
-    assert_eq!(harness.caret(cx).map(|(ix, _)| ix), Some(0));
-}
-
-#[gpui_kit::test]
-fn clicking_below_the_document_appends_a_paragraph(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("only", cx);
-
-    harness.ui(cx, |window, cx| window.click("trailing-space", cx));
-    assert_eq!(harness.texts(cx), vec!["only", ""]);
-    assert_eq!(harness.caret(cx).map(|(ix, _)| ix), Some(1));
-}
-
-#[gpui_kit::test]
-fn deleting_the_last_block_leaves_an_empty_paragraph(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("# gone", cx);
-    harness.press("secondary-shift-backspace", cx);
-
-    assert_eq!(harness.texts(cx), vec![""]);
-    assert_eq!(harness.types(cx), vec![types::PARAGRAPH]);
-}
-
-#[gpui_kit::test]
-fn the_emoji_menu_replaces_the_shortcode(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("ship it :rocket", cx);
-    assert!(cx.update(|cx| harness.editor.read(cx).suggestion_is_open()));
-
-    harness.press("enter", cx);
-    assert_eq!(harness.texts(cx), vec!["ship it 🚀"]);
-    assert!(!cx.update(|cx| harness.editor.read(cx).suggestion_is_open()));
-}
-
-#[gpui_kit::test]
-fn the_mention_menu_inserts_a_marked_name(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("ping @ada", cx);
-    assert!(cx.update(|cx| harness.editor.read(cx).suggestion_is_open()));
-
-    harness.press("enter", cx);
-    assert_eq!(harness.texts(cx), vec!["ping @Ada Lovelace "]);
-    cx.update(|cx| {
-        let block = &harness.editor.read(cx).content()[0];
-        assert!(block.marks.has(
-            &riffly::editor::MarkKind::Mention(Default::default()),
-            &(5..18)
-        ));
-    });
-}
-
-#[gpui_kit::test]
-fn a_colon_in_prose_does_not_hold_a_menu_open(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("note: something", cx);
-    assert!(!cx.update(|cx| harness.editor.read(cx).suggestion_is_open()));
-    assert_eq!(harness.texts(cx), vec!["note: something"]);
-}
-
-#[gpui_kit::test]
-fn arrow_down_leaves_a_code_block_at_the_end_of_the_document(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("```", cx);
-    harness.type_text(" ", cx);
-    assert_eq!(harness.types(cx), vec![types::CODE_BLOCK]);
-
-    harness.type_text("let x = 1;", cx);
-    harness.press("down", cx);
-
-    assert_eq!(
-        harness.types(cx),
-        vec![types::CODE_BLOCK, types::PARAGRAPH]
-    );
-    assert_eq!(harness.caret(cx).map(|(ix, _)| ix), Some(1));
-}
-
-#[gpui_kit::test]
-fn enter_inside_a_code_block_adds_a_line(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("``` ", cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-
-    assert_eq!(harness.texts(cx), vec!["one\ntwo"]);
-    assert_eq!(harness.types(cx), vec![types::CODE_BLOCK]);
-}
-
-#[gpui_kit::test]
-fn enter_in_the_middle_of_a_heading_keeps_both_halves_headings(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("# one two", cx);
-    for _ in 0..4 {
-        harness.press("left", cx);
+            found
+        })
     }
-    harness.press("enter", cx);
 
-    assert_eq!(harness.texts(cx), vec!["one", " two"]);
-    assert_eq!(harness.types(cx), vec![types::HEADING, types::HEADING]);
+    fn compose(&self, cx: &mut TestAppContext, text: &str) {
+        self.edit(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, text, None, window, cx)
+        });
+    }
 
-    // At the end of a heading, Enter starts a paragraph instead.
-    harness.press("end", cx);
-    harness.press("enter", cx);
-    assert_eq!(
-        harness.types(cx),
-        vec![types::HEADING, types::HEADING, types::PARAGRAPH]
-    );
-}
+    fn commit(&self, cx: &mut TestAppContext, text: &str) {
+        self.edit(cx, |editor, window, cx| {
+            editor.replace_text_in_range(None, text, window, cx)
+        });
+    }
 
-#[gpui_kit::test]
-fn the_slash_menu_groups_items_in_template_order(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("", cx);
-
-    let groups: Vec<&str> = cx.update(|cx| {
-        let mut seen: Vec<&str> = Vec::new();
-        for item in harness.editor.read(cx).suggestion_items(cx) {
-            if seen.last() != Some(&item.group()) {
-                seen.push(item.group());
+    fn mouse(
+        &self,
+        cx: &mut TestAppContext,
+        button: MouseButton,
+        at: Point<Pixels>,
+        clicks: usize,
+        shift: bool,
+    ) {
+        let modifiers = Modifiers { shift, ..Default::default() };
+        self.ui(cx, |_, window, cx| {
+            for click_count in 1..=clicks {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button,
+                        position: at,
+                        modifiers,
+                        click_count,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button,
+                        position: at,
+                        modifiers,
+                        click_count,
+                    }),
+                    cx,
+                );
             }
-        }
-        seen
-    });
-    assert_eq!(groups, vec!["Style", "Insert", "Upload"]);
-}
-
-#[gpui_kit::test]
-fn the_emoji_entry_of_the_slash_menu_opens_the_emoji_menu(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("emoji", cx);
-    harness.press("enter", cx);
-
-    assert!(cx.update(|cx| harness.editor.read(cx).suggestion_is_open()));
-    harness.type_text("rocket", cx);
-    harness.press("enter", cx);
-    assert_eq!(harness.texts(cx), vec!["🚀"]);
-}
-
-#[gpui_kit::test]
-fn an_image_block_takes_a_dropped_file(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("image", cx);
-    harness.press("enter", cx);
-    assert_eq!(harness.types(cx)[0], types::IMAGE);
-
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0)).unwrap();
-    cx.update(|cx| {
-        harness.editor.clone().update(cx, |editor, cx| {
-            editor.set_image_source(id, std::path::PathBuf::from("/tmp/picture.png"), cx)
-        })
-    });
-
-    cx.update(|cx| {
-        let block = &harness.editor.read(cx).content()[0];
-        assert_eq!(block.attrs.src.as_deref(), Some("/tmp/picture.png"));
-        assert_eq!(block.attrs.alt.as_deref(), Some("picture.png"));
-    });
-}
-
-#[gpui_kit::test]
-fn dragging_across_paragraphs_selects_the_text_between(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("enter", cx);
-    harness.type_text("three", cx);
-
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.drag_to(("block", 1usize), ("block", 3usize), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    assert_eq!(cx.update(|cx| harness.editor.read(cx).selected_blocks().len()), 3);
-
-    // The press was past the end of "one", so that line is not part of it.
-    harness.ui(cx, |window, cx| window.press("backspace", cx));
-    assert_eq!(harness.texts(cx), vec!["one"]);
-    assert_eq!(harness.caret(cx), Some((0, 3)));
-}
-
-#[gpui_kit::test]
-fn shift_clicking_another_block_selects_the_range(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("enter", cx);
-    harness.type_text("three", cx);
-
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(("block", 1usize), cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        let position = window.find(("block", 3usize)).bounds().center();
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
-                button: gpui_kit::MouseButton::Left,
-                position,
-                modifiers: gpui_kit::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    assert_eq!(cx.update(|cx| harness.editor.read(cx).selected_blocks().len()), 3);
-}
-
-#[gpui_kit::test]
-fn typing_over_a_selection_replaces_only_the_selected_text(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("shift-up", cx);
-    assert_eq!(cx.update(|cx| harness.editor.read(cx).selected_blocks().len()), 2);
-
-    harness.type_text("x", cx);
-    assert_eq!(harness.texts(cx), vec!["onex"]);
-}
-
-#[gpui_kit::test]
-fn bold_over_a_selection_marks_every_paragraph_in_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("secondary-a", cx);
-
-    harness.press("secondary-b", cx);
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        for block in editor.content() {
-            assert!(
-                block.marks.has(&MarkKind::Bold, &(0..block.text.len())),
-                "block {:?} is not bold",
-                block.text
-            );
-        }
-    });
-
-    // A second press takes it off every block again.
-    harness.press("secondary-b", cx);
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        for block in editor.content() {
-            assert!(!block.marks.has(&MarkKind::Bold, &(0..block.text.len())));
-        }
-    });
-}
-
-#[gpui_kit::test]
-fn turning_selected_blocks_into_a_list_changes_all_of_them(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("shift-up", cx);
-
-    harness.press("secondary-shift-8", cx);
-    assert_eq!(
-        harness.types(cx),
-        vec![types::BULLET_LIST, types::BULLET_LIST]
-    );
-}
-
-#[gpui_kit::test]
-fn commenting_a_selection_opens_a_thread(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("needs review", cx);
-    harness.ui(cx, |window, cx| {
-        window.press("secondary-a", cx);
-        window.press("secondary-shift-m", cx);
-    });
-
-    let (threads, quote) = cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        (
-            editor.comment_threads().len(),
-            editor
-                .comment_threads()
-                .first()
-                .map(|thread| thread.quote().to_string()),
-        )
-    });
-    assert_eq!(threads, 1);
-    assert_eq!(quote.as_deref(), Some("needs review"));
-
-    // The commented range carries the mark that anchors the thread.
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let id = editor.comment_threads()[0].id();
-        let block = &editor.content()[0];
-        assert!(block.marks.has(&MarkKind::Comment(id), &(0..block.text.len())));
-    });
-
-    // Typing into the draft and pressing Enter posts the comment.
-    harness.ui(cx, |window, cx| {
-        window.input("looks good", cx);
-        window.press("enter", cx);
-    });
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let thread = &editor.comment_threads()[0];
-        assert_eq!(thread.comments().len(), 1);
-        assert_eq!(thread.comments()[0].body(), "looks good");
-        assert_eq!(thread.comments()[0].author(), "You");
-    });
-}
-
-#[gpui_kit::test]
-fn an_abandoned_comment_leaves_no_thread_behind(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("draft text", cx);
-    harness.ui(cx, |window, cx| {
-        window.press("secondary-a", cx);
-        window.press("secondary-shift-m", cx);
-        window.press("escape", cx);
-    });
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.comment_threads().is_empty());
-        assert!(editor.content()[0].marks.is_empty());
-    });
-}
-
-#[gpui_kit::test]
-fn resolving_a_thread_takes_the_highlight_off(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("ship it", cx);
-    harness.ui(cx, |window, cx| {
-        window.press("secondary-a", cx);
-        window.press("secondary-shift-m", cx);
-        window.input("done", cx);
-        window.press("enter", cx);
-    });
-
-    let id = cx.update(|cx| harness.editor.read(cx).comment_threads()[0].id());
-    harness.ui(cx, |window, cx| window.click("resolve-thread", cx));
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let thread = editor.comment_thread(id).expect("thread is kept");
-        assert!(thread.is_resolved());
-        assert!(editor.content()[0].marks.is_empty());
-        assert!(editor.open_thread().is_none());
-    });
-}
-
-#[gpui_kit::test]
-fn the_slash_menu_inserts_a_table_and_tab_walks_its_cells(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-
-    let (ty, rows, columns) = cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let id = editor.block_id_at(0).expect("a table block");
-        let grid = editor.grid(id).expect("a grid beside it");
-        (editor.content()[0].ty.to_string(), grid.rows(), grid.columns())
-    });
-    assert_eq!(ty, types::TABLE);
-    assert_eq!((rows, columns), (3, 3));
-
-    // The caret starts in the header cell; Tab walks across the row.
-    harness.type_text("Name", cx);
-    harness.press("tab", cx);
-    harness.type_text("Role", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let id = editor.block_id_at(0).unwrap();
-        let grid = editor.grid(id).unwrap();
-        assert_eq!(grid.cell(CellPosition::new(0, 0)).unwrap().text(), "Name");
-        assert_eq!(grid.cell(CellPosition::new(0, 1)).unwrap().text(), "Role");
-    });
-}
-
-#[gpui_kit::test]
-fn tab_in_the_last_cell_adds_a_row(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-    // Walk to the last cell: 3 x 3 - 1 tabs.
-    for _ in 0..8 {
-        harness.press("tab", cx);
-    }
-    harness.press("tab", cx);
-
-    let rows = cx.update(|cx| harness.editor.read(cx).grid(id).unwrap().rows());
-    assert_eq!(rows, 4);
-}
-
-#[gpui_kit::test]
-fn a_table_survives_undo_and_redo_with_its_text(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    harness.type_text("Kept", cx);
-
-    harness.press("secondary-z", cx);
-    harness.press("secondary-shift-z", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let id = editor.block_id_at(0).expect("the table is back");
-        let grid = editor.grid(id).expect("with a grid");
-        assert_eq!(grid.cell(CellPosition::new(0, 0)).unwrap().text(), "Kept");
-    });
-}
-
-#[gpui_kit::test]
-fn a_table_grows_and_shrinks_by_row_and_column(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-
-    // Type in the header so the shape is observable after the edits.
-    harness.type_text("A", cx);
-    harness.press("tab", cx);
-    harness.type_text("B", cx);
-
-    // The controls show while the pointer is over the table.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.hover(("block", id.0 as usize), cx);
-        window.render_frame(cx);
-        window.click(("add-column", id.0 as usize), cx);
-        window.render_frame(cx);
-        window.hover(("block", id.0 as usize), cx);
-        window.render_frame(cx);
-        window.click(("add-row", id.0 as usize), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    let (rows, columns) = cx.update(|cx| {
-        let grid = harness.editor.read(cx).grid(id).unwrap();
-        (grid.rows(), grid.columns())
-    });
-    assert_eq!((rows, columns), (4, 4));
-
-    // The row control beside the first row takes that row away.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.hover(("block", id.0 as usize), cx);
-        window.render_frame(cx);
-        window.click(("drop-row", 0usize), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    let (rows, header) = cx.update(|cx| {
-        let grid = harness.editor.read(cx).grid(id).unwrap();
-        (
-            grid.rows(),
-            grid.cell(CellPosition::new(0, 0)).unwrap().text().to_string(),
-        )
-    });
-    assert_eq!(rows, 3);
-    assert_eq!(header, "", "the row carrying A was the one removed");
-}
-
-#[gpui_kit::test]
-fn a_table_column_is_taken_away_by_its_control(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-    harness.type_text("A", cx);
-    harness.press("tab", cx);
-    harness.type_text("B", cx);
-
-    // The control above the first column takes that column away.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.hover(("block", id.0 as usize), cx);
-        window.render_frame(cx);
-        window.click(("drop-column", 0usize), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    let (rows, columns, header) = cx.update(|cx| {
-        let grid = harness.editor.read(cx).grid(id).unwrap();
-        (
-            grid.rows(),
-            grid.columns(),
-            grid.cell(CellPosition::new(0, 0)).unwrap().text().to_string(),
-        )
-    });
-    assert_eq!((rows, columns), (3, 2));
-    assert_eq!(header, "B", "the column carrying A was the one removed");
-}
-
-#[gpui_kit::test]
-fn a_table_copies_as_a_markdown_table(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    harness.type_text("Name", cx);
-    harness.press("tab", cx);
-    harness.type_text("Role", cx);
-
-    harness.press("escape", cx);
-    let markdown = cx.update(|cx| harness.editor.read(cx).selected_markdown(cx));
-    assert!(
-        markdown.starts_with("| Name | Role |"),
-        "unexpected markdown: {markdown}"
-    );
-    assert!(markdown.contains("| --- | --- |"));
-}
-
-#[gpui_kit::test]
-fn the_toolbar_waits_for_the_button_to_come_up(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("select me", cx);
-
-    // Mid-drag the toolbar stays away, however much text is covered.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        let bounds = window.find(("block", 1usize)).bounds();
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
-                button: gpui_kit::MouseButton::Left,
-                position: bounds.center(),
-                modifiers: Default::default(),
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .unwrap();
-    assert!(cx.update(|cx| harness.editor.read(cx).press_in_progress()));
-    assert!(!cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)));
-
-    // Once the button comes up a selection shows it again.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
-                button: gpui_kit::MouseButton::Left,
-                position: window.find(("block", 1usize)).bounds().center(),
-                modifiers: Default::default(),
-                click_count: 1,
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-        window.press("secondary-a", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    assert!(cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)));
-}
-
-#[gpui_kit::test]
-fn duplicating_a_selection_copies_every_block_below_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("shift-up", cx);
-
-    harness.press("secondary-d", cx);
-    assert_eq!(harness.texts(cx), vec!["one", "two", "one", "two"]);
-    assert_eq!(cx.update(|cx| harness.editor.read(cx).selected_blocks().len()), 2);
-}
-
-#[gpui_kit::test]
-fn the_comment_box_takes_the_toolbar_off_screen(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one line", cx);
-    harness.press("secondary-a", cx);
-    assert!(
-        cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)),
-        "a selection shows the toolbar"
-    );
-
-    harness.press("secondary-shift-m", cx);
-    assert!(
-        !cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)),
-        "the comment box replaces it"
-    );
-
-    harness.press("escape", cx);
-    assert!(
-        cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)),
-        "cancelling the comment gives the selection, and the toolbar, back"
-    );
-}
-
-#[gpui_kit::test]
-fn clicking_different_lines_of_a_block_does_not_move_the_page(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text(
-        "This paragraph is deliberately long enough that it wraps onto several rows inside its own input, which is where a click on one row must not change the height of anything.",
-        cx,
-    );
-    harness.press("enter", cx);
-    harness.type_text("below", cx);
-
-    let heights = |cx: &mut TestAppContext| -> (f32, f32) {
-        cx.update_window(harness.window, |_, window, cx| {
-            window.render_frame(cx);
-            (
-                f32::from(window.find(("block", 1usize)).bounds().size.height),
-                f32::from(window.find(("block", 2usize)).bounds().origin.y),
-            )
-        })
-        .unwrap()
-    };
-
-    let first = heights(cx);
-    for offset in [4., 20., 40., 60.] {
-        cx.update_window(harness.window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click_at(("block", 1usize), gpui_kit::point(px(200.), px(offset)), cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        let now = heights(cx);
-        assert_eq!(
-            now, first,
-            "clicking at y={offset} changed the block height or what follows it"
-        );
-    }
-}
-
-#[gpui_kit::test]
-fn clicking_the_last_row_does_not_scroll_the_block(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text(
-        "This paragraph is deliberately long enough that it wraps onto several rows inside its own input, which is where a click on one row must not shift the text that is already on screen.",
-        cx,
-    );
-
-    let offset_after_click = |y: f32, cx: &mut TestAppContext| -> (f32, f32) {
-        cx.update_window(harness.window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click_at(("block", 1usize), gpui_kit::point(px(200.), px(y)), cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            let id = editor.block_id_at(0).unwrap();
-            let offset = editor.block_scroll_offset(id, cx).unwrap();
-            (f32::from(offset.x), f32::from(offset.y))
-        })
-    };
-
-    let top = offset_after_click(4., cx);
-    let bottom = offset_after_click(60., cx);
-    assert_eq!(top, (0., 0.), "the block starts unscrolled");
-    assert_eq!(bottom, top, "clicking the last row scrolled the block");
-
-    // The reason it cannot scroll: the text area is never shorter than the
-    // text, whatever the input keeps for itself.
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        for block in editor.content() {
-            let id = editor.block_id_at(0).unwrap();
-            let _ = block;
-            assert!(
-                editor.text_area_fits_text(id, cx),
-                "the text area is shorter than the text in it"
-            );
-        }
-    });
-}
-
-#[gpui_kit::test]
-fn every_block_gets_a_text_area_that_fits_its_text(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("# A heading that is long enough to wrap once it reaches the end of the column", cx);
-    harness.press("enter", cx);
-    harness.type_text(
-        "A paragraph long enough to wrap across three rows, which is the shape that makes a short text area show up as text jumping whenever the caret changes row.",
-        cx,
-    );
-    harness.press("enter", cx);
-    harness.type_text("- a list item", cx);
-
-    cx.update_window(harness.window, |_, window, cx| {
-        // A second frame lets the measured inset settle.
-        window.render_frame(cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        for ix in 0..editor.content().len() {
-            let id = editor.block_id_at(ix).unwrap();
-            assert!(
-                editor.text_area_fits_text(id, cx),
-                "block {ix} has a text area shorter than its text"
-            );
-            assert_eq!(
-                editor.block_scroll_offset(id, cx).map(|p| f32::from(p.y)),
-                Some(0.),
-                "block {ix} scrolled inside itself"
-            );
-        }
-    });
-}
-
-#[gpui_kit::test]
-fn a_cell_grows_to_hold_text_that_wraps(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-
-    let one_row = cx.update(|cx| {
-        f32::from(harness.editor.read(cx).grid(id).unwrap().row_text_height(0))
-    });
-
-    harness.type_text(
-        "a cell with quite a lot of text in it, far more than one row can hold",
-        cx,
-    );
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-
-    let (wrapped, fits, scroll) = cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        (
-            f32::from(editor.grid(id).unwrap().row_text_height(0)),
-            editor.cells_fit_their_text(id, cx),
-            editor.cell_scroll_offset(id, CellPosition::new(0, 0), cx),
-        )
-    });
-    assert!(
-        wrapped > one_row,
-        "the row stayed {one_row} tall for text that has to wrap (now {wrapped})"
-    );
-    let metrics = cx.update(|cx| {
-        harness
-            .editor
-            .read(cx)
-            .cell_metrics(id, CellPosition::new(0, 0), cx)
-    });
-    assert!(fits, "a cell is shorter than the text in it");
-    assert_eq!(
-        scroll,
-        Some(0.),
-        "a cell scrolled inside itself; metrics (needed, area, line, scroll) = {metrics:?}"
-    );
-}
-
-#[gpui_kit::test]
-fn every_cell_of_a_row_is_as_tall_as_the_row(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-
-    // One cell of the second row takes two lines; the rest of the row follows.
-    cx.update_window(harness.window, |_, window, cx| {
-        harness.editor.clone().update(cx, |editor, cx| {
-            editor.set_cell_text(
-                id,
-                CellPosition::new(1, 1),
-                "text long enough that this cell has to take a second line for it",
-                window,
-                cx,
-            );
         });
-        window.render_frame(cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    }
 
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let grid = editor.grid(id).unwrap();
-        assert!(
-            grid.row_text_height(1) > grid.row_text_height(0),
-            "the row with wrapped text did not grow"
-        );
-        for column in 0..grid.columns() {
-            let at = CellPosition::new(1, column);
-            let (needed, area, _, scroll) = editor.cell_metrics(id, at, cx).unwrap();
-            assert!(
-                area + 0.01 >= needed,
-                "cell {column} has {area} of room for {needed} of text"
-            );
-            assert_eq!(scroll, 0., "cell {column} scrolled inside itself");
-        }
-        assert!(editor.cells_fit_their_text(id, cx));
-    });
+    fn click_text(&self, cx: &mut TestAppContext, at: Point<Pixels>) {
+        self.mouse(cx, MouseButton::Left, at, 1, false);
+    }
+
+    fn drag(&self, cx: &mut TestAppContext, from: Point<Pixels>, to: Point<Pixels>) {
+        self.ui(cx, |_, window, cx| window.drag(from, to, cx));
+    }
+
+    fn copied(&self, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).unwrap_or_default()
+    }
+
+    fn paste(&self, cx: &mut TestAppContext, text: &str) {
+        let item = ClipboardItem::new_string(text.to_owned());
+        cx.update(|cx| cx.write_to_clipboard(item));
+        self.press(cx, "secondary-v");
+    }
+}
+
+// Typing and the model.
+
+#[gpui_kit::test]
+fn typing_and_enter_write_paragraphs(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.write(cx, "Hello");
+    page.press(cx, "enter");
+    page.write(cx, "world");
+    assert_eq!(page.texts(cx), ["Hello", "world"]);
+    assert_eq!(page.markdown(cx), "Hello\n\nworld\n");
+    assert_eq!(page.head(cx), (1, 5));
 }
 
 #[gpui_kit::test]
-fn a_table_in_a_loaded_document_comes_back_with_its_cells(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(editor::init);
+fn shift_enter_breaks_the_line_inside_the_paragraph(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.write(cx, "one");
+    page.press(cx, "shift-enter");
+    page.write(cx, "two");
+    assert_eq!(page.texts(cx), ["one\ntwo"]);
+}
 
+#[gpui_kit::test]
+fn an_untouched_document_is_written_back_as_it_was(cx: &mut TestAppContext) {
+    let source = "# Title\n\nSome **bold**, *italic*, `code` and [a link](https://example.com).\n\n\
+                  - one\n  - inner\n- two\n\n- [ ] open\n- [x] done\n\n> quoted\n\n\
+                  ```rust\nfn main() {}\n\n// end\n```\n\n---\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n\
+                  日本語と絵文字 👨‍👩‍👧\n";
+    let page = open(cx, source);
+    let written = page.markdown(cx);
+    let again = markdown::parse(&written);
+    let loaded = page.read(cx, |editor| {
+        editor.page().blocks().iter().map(|block| block.content.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(again.len(), loaded.len());
+    for (left, right) in again.iter().zip(&loaded) {
+        assert_eq!((&left.ty, &left.text, left.indent, &left.rows),
+            (&right.ty, &right.text, right.indent, &right.rows));
+    }
+    for piece in ["**bold**", "*italic*", "`code`", "[a link](https://example.com)",
+        "- [x] done", "> quoted", "```rust\nfn main() {}\n\n// end\n```", "👨‍👩‍👧"] {
+        assert!(written.contains(piece), "{piece} is missing from\n{written}");
+    }
+}
+
+#[gpui_kit::test]
+fn html_carries_the_marks_and_types(cx: &mut TestAppContext) {
+    let page = open(cx, "## Head\n\nSome bold text\n\n- item\n");
+    page.select(cx, 1, 5..9);
+    page.press(cx, "secondary-b");
+    let written = page.editor.read_with(cx, |editor, cx| editor.to_html(cx));
+    let blocks = html::parse(&written);
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
+        ["Head", "Some bold text", "item"]);
+    assert!(blocks[1].marks.has(&MarkKind::Bold, &(5..9)));
+    assert!(blocks[0].is(HEADING) && blocks[2].is(BULLET_LIST));
+}
+
+// Input methods.
+
+#[gpui_kit::test]
+fn composed_text_joins_the_document_only_when_committed(cx: &mut TestAppContext) {
+    let page = open(cx, "ab");
+    page.caret_to(cx, 0, 1);
+    let before = page.caret(cx);
+    page.compose(cx, "に");
+    page.compose(cx, "にほん");
+    assert_eq!(page.texts(cx), ["ab"]);
+    assert_eq!(page.read(cx, |e| e.composed_text()).as_deref(), Some("にほん"));
+    assert!(page.caret(cx).left() > before.left(), "the caret follows what is composed");
+    page.commit(cx, "日本");
+    assert_eq!(page.texts(cx), ["a日本b"]);
+    assert_eq!(page.read(cx, |e| e.composed_text()), None);
+    assert_eq!(page.head(cx), (0, 1 + "日本".len()));
+}
+
+#[gpui_kit::test]
+fn composing_grows_the_paragraph_and_cancelling_gives_the_height_back(cx: &mut TestAppContext) {
+    let page = open_sized(cx, markdown::parse("ab\n\nbelow"), 420., 700.);
+    page.caret_to(cx, 0, 2);
+    let (height, below) = (page.block(cx, 0).size.height, page.block(cx, 1).top());
+    page.compose(cx, &"にほんご".repeat(20));
+    assert!(page.block(cx, 0).size.height > height);
+    assert!(page.block(cx, 1).top() > below);
+    page.commit(cx, "");
+    assert_eq!(page.texts(cx), ["ab", "below"]);
+    assert_eq!(page.block(cx, 0).size.height, height);
+    assert_eq!(page.block(cx, 1).top(), below);
+}
+
+#[gpui_kit::test]
+fn composing_replaces_a_selection_across_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nmiddle\n\nGoodbye now");
+    page.caret_to(cx, 0, 6);
+    page.press(cx, "shift-down shift-down");
+    page.compose(cx, "に");
+    page.commit(cx, "二");
+    let texts = page.texts(cx);
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].starts_with("Hello 二"), "{texts:?}");
+}
+
+#[gpui_kit::test]
+fn an_input_method_is_told_where_the_composition_is(cx: &mut TestAppContext) {
+    let page = open(cx, "ab");
+    page.caret_to(cx, 0, 2);
+    page.compose(cx, "かな");
+    let caret = page.caret(cx);
+    let (range, bounds) = page.edit(cx, |editor, window, cx| {
+        let range = editor.marked_text_range(window, cx).unwrap();
+        let bounds = editor.bounds_for_range(range.clone(), Bounds::default(), window, cx);
+        (range, bounds)
+    });
+    assert_eq!(range.len(), 2, "counted in UTF-16");
+    let bounds = bounds.unwrap();
+    assert!((bounds.top() - caret.top()).abs() < px(4.));
+}
+
+// Graphemes.
+
+#[gpui_kit::test]
+fn arrows_and_backspace_treat_an_emoji_family_as_one_character(cx: &mut TestAppContext) {
+    let family = "👨‍👩‍👧";
+    let page = empty(cx);
+    page.commit(cx, &format!("日{family}本"));
+    page.press(cx, "left left");
+    assert_eq!(page.head(cx), (0, 3));
+    page.press(cx, "right");
+    assert_eq!(page.head(cx), (0, 3 + family.len()));
+    page.press(cx, "backspace");
+    assert_eq!(page.texts(cx), ["日本"]);
+    page.press(cx, "delete");
+    assert_eq!(page.texts(cx), ["日"]);
+}
+
+// Moving.
+
+#[gpui_kit::test]
+fn up_and_down_keep_the_horizontal_place_across_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "a long first line of text\n\nab\n\na long third line of text");
+    page.caret_to(cx, 0, 14);
+    let x = page.caret(cx).left();
+    page.press(cx, "down");
+    assert_eq!(page.head(cx), (1, 2));
+    page.press(cx, "down");
+    assert_eq!(page.head(cx).0, 2);
+    assert!((page.caret(cx).left() - x).abs() < px(8.));
+    page.press(cx, "up up");
+    assert_eq!(page.head(cx), (0, 14));
+}
+
+#[gpui_kit::test]
+fn up_and_down_go_row_by_row_in_a_wrapped_paragraph(cx: &mut TestAppContext) {
+    let page = open_sized(cx, vec![BlockContent::paragraph("word ".repeat(60))], 420., 700.);
+    page.caret_to(cx, 0, 0);
+    let top = page.caret(cx).top();
+    page.press(cx, "down");
+    assert_eq!(page.head(cx).0, 0);
+    assert!(page.head(cx).1 > 0);
+    assert!(page.caret(cx).top() > top);
+    let row = page.head(cx).1;
+    page.press(cx, "end");
+    let end = page.head(cx).1;
+    assert!(end > row && end < 300, "End stops at the end of the row");
+    page.press(cx, "home");
+    assert_eq!(page.head(cx).1, row);
+}
+
+#[gpui_kit::test]
+fn left_and_right_cross_paragraphs_and_collapse_a_selection(cx: &mut TestAppContext) {
+    let page = open(cx, "one\n\ntwo");
+    page.caret_to(cx, 0, 3);
+    page.press(cx, "right");
+    assert_eq!(page.head(cx), (1, 0));
+    page.press(cx, "left");
+    assert_eq!(page.head(cx), (0, 3));
+    page.select(cx, 0, 1..3);
+    page.press(cx, "left");
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 1), (0, 1)));
+    page.select(cx, 0, 1..3);
+    page.press(cx, "right");
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 3), (0, 3)));
+}
+
+#[gpui_kit::test]
+fn down_from_the_last_block_adds_one_paragraph(cx: &mut TestAppContext) {
+    let page = open(cx, "text");
+    page.press(cx, "secondary-end down");
+    assert_eq!(page.texts(cx), ["text", ""]);
+    page.press(cx, "down");
+    assert_eq!(page.texts(cx), ["text", ""]);
+}
+
+#[gpui_kit::test]
+fn the_ends_of_the_document_and_words(cx: &mut TestAppContext) {
+    let page = open(cx, "one two\n\nthree four");
+    page.press(cx, "secondary-end");
+    assert_eq!(page.head(cx), (1, 10));
+    let left = if cfg!(target_os = "macos") { "alt-left" } else { "ctrl-left" };
+    page.press(cx, left);
+    assert_eq!(page.head(cx), (1, 6));
+    page.press(cx, "secondary-backspace");
+    assert_eq!(page.texts(cx)[1], "four");
+    page.press(cx, "secondary-home");
+    assert_eq!(page.head(cx), (0, 0));
+}
+
+// Selecting.
+
+#[gpui_kit::test]
+fn shift_arrows_across_paragraphs_keep_the_caret_at_the_moving_end(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nmiddle\n\nGoodbye now");
+    page.caret_to(cx, 0, 6);
+    let start = page.caret(cx);
+    page.press(cx, "shift-down shift-down");
+    assert_eq!(page.anchor(cx), (0, 6));
+    assert_eq!(page.head(cx).0, 2);
+    let caret = page.caret(cx);
+    assert!(caret.top() > start.bottom(), "the caret is drawn where the selection ends");
+    assert!(page.block(cx, 2).top() <= caret.top() + px(1.));
+
+    // Back up past where it began, the caret leads the other way.
+    page.press(cx, "shift-up shift-up shift-left");
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 6), (0, 5)));
+}
+
+#[gpui_kit::test]
+fn typing_replaces_a_selection_across_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nmiddle\n\nGoodbye now");
+    page.caret_to(cx, 0, 6);
+    page.press(cx, "shift-down shift-down shift-home");
+    page.press(cx, "shift-right shift-right shift-right shift-right");
+    assert_eq!(page.head(cx), (2, 4));
+    page.write(cx, "X");
+    assert_eq!(page.texts(cx), ["Hello Xbye now"]);
+    assert_eq!(page.head(cx), (0, 7));
+    page.press(cx, "secondary-z");
+    assert_eq!(page.texts(cx), ["Hello world", "middle", "Goodbye now"]);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 6), (2, 4)));
+}
+
+#[gpui_kit::test]
+fn dragging_across_paragraphs_selects_from_character_to_character(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nmiddle\n\nGoodbye now");
+    let (from, to) = (page.spot(cx, 0, 6), page.spot(cx, 2, 4));
+    page.drag(cx, from, to);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 6), (2, 4)));
+    let caret = page.caret(cx);
+    assert!((caret.left() - to.x).abs() < px(2.) && caret.top() < to.y && caret.bottom() > to.y);
+    page.write(cx, "日");
+    assert_eq!(page.texts(cx), ["Hello 日bye now"]);
+}
+
+#[gpui_kit::test]
+fn dragging_upwards_puts_the_caret_at_the_top(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nmiddle\n\nGoodbye now");
+    let (from, to) = (page.spot(cx, 2, 4), page.spot(cx, 0, 0));
+    page.drag(cx, from, to);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((2, 4), (0, 0)));
+    assert!((page.caret(cx).center().y - to.y).abs() < px(2.));
+    page.press(cx, "backspace");
+    assert_eq!(page.texts(cx), ["bye now"]);
+}
+
+#[gpui_kit::test]
+fn clicks_place_extend_and_take_words_and_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nsecond line");
+    let (word, below) = (page.spot(cx, 0, 8), page.spot(cx, 1, 3));
+    page.click_text(cx, word);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 8), (0, 8)));
+    page.mouse(cx, MouseButton::Left, below, 1, true);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 8), (1, 3)));
+    page.mouse(cx, MouseButton::Left, word, 2, false);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 6), (0, 11)));
+    page.mouse(cx, MouseButton::Left, word, 3, false);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 0), (0, 11)));
+}
+
+#[gpui_kit::test]
+fn clicking_below_the_text_goes_to_a_last_paragraph(cx: &mut TestAppContext) {
+    let page = open(cx, "text");
+    page.click(cx, "trailing-space");
+    assert_eq!(page.texts(cx), ["text", ""]);
+    assert_eq!(page.head(cx), (1, 0));
+    page.click(cx, "trailing-space");
+    assert_eq!(page.texts(cx), ["text", ""]);
+}
+
+#[gpui_kit::test]
+fn escape_drops_the_selection_and_never_takes_the_paragraph(cx: &mut TestAppContext) {
+    let page = open(cx, "some text");
+    page.select(cx, 0, 0..4);
+    page.press(cx, "escape");
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 4), (0, 4)));
+    page.press(cx, "escape");
+    assert!(!page.read(cx, |e| e.page().has_selection()));
+}
+
+#[gpui_kit::test]
+fn deleting_everything_leaves_an_empty_paragraph(cx: &mut TestAppContext) {
+    let page = open(cx, "# Title\n\n- one\n\n---\n\n| a | b |\n| --- | --- |\n| 1 | 2 |");
+    page.press(cx, "secondary-a backspace");
+    assert_eq!(page.types(cx), [PARAGRAPH]);
+    assert_eq!(page.texts(cx), [""]);
+    page.write(cx, "again");
+    assert_eq!(page.texts(cx), ["again"]);
+}
+
+// Backspace, Delete, Enter.
+
+#[gpui_kit::test]
+fn backspace_and_delete_join_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "one\n\ntwo\n\nthree");
+    page.caret_to(cx, 1, 0);
+    page.press(cx, "backspace");
+    assert_eq!(page.texts(cx), ["onetwo", "three"]);
+    assert_eq!(page.head(cx), (0, 3));
+    page.press(cx, "end delete");
+    assert_eq!(page.texts(cx), ["onetwothree"]);
+}
+
+#[gpui_kit::test]
+fn backspace_deletes_a_rule_above(cx: &mut TestAppContext) {
+    let page = open(cx, "one\n\n---\n\ntwo");
+    page.caret_to(cx, 2, 0);
+    page.press(cx, "backspace");
+    assert_eq!(page.texts(cx), ["one", "two"]);
+}
+
+#[gpui_kit::test]
+fn enter_after_a_heading_is_a_paragraph_and_inside_it_two_headings(cx: &mut TestAppContext) {
+    let page = open(cx, "# Heading");
+    page.caret_to(cx, 0, 7);
+    page.press(cx, "enter");
+    page.write(cx, "text");
+    assert_eq!(page.types(cx), [HEADING, PARAGRAPH]);
+    page.caret_to(cx, 0, 4);
+    page.press(cx, "enter");
+    assert_eq!(page.types(cx), [HEADING, HEADING, PARAGRAPH]);
+    assert_eq!(page.texts(cx), ["Head", "ing", "text"]);
+}
+
+// Lists.
+
+#[gpui_kit::test]
+fn enter_continues_a_list_and_ends_it_in_an_empty_item(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.write(cx, "- one");
+    page.press(cx, "enter");
+    page.write(cx, "two");
+    page.press(cx, "enter tab");
+    assert_eq!(page.types(cx), [BULLET_LIST; 3]);
+    assert_eq!(page.read(cx, |e| e.page().blocks()[2].indent), 1);
+    page.press(cx, "enter");
+    assert_eq!(page.read(cx, |e| e.page().blocks()[2].indent), 0);
+    page.press(cx, "enter");
+    assert_eq!(page.types(cx), [BULLET_LIST, BULLET_LIST, PARAGRAPH]);
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_box_ticks_a_to_do(cx: &mut TestAppContext) {
+    let page = open(cx, "- [ ] one\n- [ ] two");
+    let id = page.read(cx, |e| e.block_id_at(1)).unwrap();
+    page.ui(cx, |_, window, cx| window.within(("block", id.0)).click("check", cx));
+    assert!(page.markdown(cx).contains("- [x] two"));
+    page.caret_to(cx, 0, 0);
+    page.press(cx, "secondary-enter");
+    assert!(page.markdown(cx).contains("- [x] one"));
+}
+
+#[gpui_kit::test]
+fn a_closed_toggle_hides_what_is_in_it(cx: &mut TestAppContext) {
     let content = vec![
-        riffly::editor::block::BlockContent::paragraph("above"),
-        editor::table_content(&[&["Name", "Role"], &["Ada", "Author"]]),
+        BlockContent::new(TOGGLE, "toggle"),
+        BlockContent::paragraph("inside").with_indent(1),
+        BlockContent::paragraph("after"),
     ];
-    let mut view = None;
-    let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
-        let editor = cx.new(|cx| RifflyEditor::with_content(content.clone(), window, cx));
-        view = Some(editor.clone());
-        Root::new(editor, window, cx)
-    });
-    let view = view.unwrap();
-    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
-        .unwrap();
+    let page = open_sized(cx, content, 1100., 800.);
+    let was = page.read(cx, |e| e.block_bounds(1)).is_some_and(|b| b.size.height > px(0.));
+    page.caret_to(cx, 0, 0);
+    page.press(cx, "secondary-enter");
+    let now = page.read(cx, |e| e.block_bounds(1)).is_some_and(|b| b.size.height > px(0.));
+    assert_ne!(was, now);
+    if now {
+        page.press(cx, "secondary-enter");
+    }
+    page.press(cx, "end down");
+    assert_eq!(page.head(cx).0, 2, "the caret passes over what is hidden");
+}
 
-    cx.update(|cx| {
-        let editor = view.read(cx);
-        let id = editor.block_id_at(1).expect("the table block");
-        let grid = editor.grid(id).expect("its cells");
-        assert_eq!((grid.rows(), grid.columns()), (2, 2));
-        assert_eq!(grid.cell(CellPosition::new(0, 0)).unwrap().text(), "Name");
-        assert_eq!(grid.cell(CellPosition::new(1, 1)).unwrap().text(), "Author");
-        assert_eq!(
-            editor.markdown_of(&[id], cx),
-            "| Name | Role |\n| --- | --- |\n| Ada | Author |"
-        );
-    });
+// Whole paragraphs.
+
+#[gpui_kit::test]
+fn duplicate_move_and_delete_act_on_the_selected_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "one\n\ntwo\n\nthree");
+    page.caret_to(cx, 0, 1);
+    page.press(cx, "shift-down secondary-shift-down");
+    assert_eq!(page.texts(cx), ["three", "one", "two"]);
+    assert_eq!((page.anchor(cx).0, page.head(cx).0), (1, 2));
+    page.press(cx, "secondary-d");
+    assert_eq!(page.texts(cx), ["three", "one", "two", "one", "two"]);
+    assert_eq!((page.anchor(cx).0, page.head(cx).0), (3, 4));
+    page.press(cx, "secondary-shift-backspace");
+    assert_eq!(page.texts(cx), ["three", "one", "two"]);
 }
 
 #[gpui_kit::test]
-fn a_table_cell_has_nothing_to_scroll(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    harness.type_text("Name", cx);
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-
-    // Asking a cell to scroll a long way is clamped to whatever room it has
-    // below its last line, which for a cell sized to its text is none.
-    let states: Vec<_> = cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let grid = editor.grid(id).unwrap();
-        grid.positions()
-            .map(|at| (at, grid.cell(at).unwrap().state().clone()))
-            .collect()
-    });
-    cx.update_window(harness.window, |_, window, cx| {
-        for (_, state) in &states {
-            state.update(cx, |state, cx| {
-                state.set_scroll_offset(gpui_kit::point(px(0.), px(-500.)), cx)
-            });
-        }
-        window.render_frame(cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        for (at, _) in &states {
-            assert_eq!(
-                editor.cell_scroll_offset(id, *at, cx),
-                Some(0.),
-                "cell {at:?} had room to scroll"
-            );
-        }
-    });
+fn type_keys_turn_paragraphs_and_back(cx: &mut TestAppContext) {
+    let page = open(cx, "one\n\ntwo");
+    page.press(cx, "secondary-a secondary-shift-7");
+    assert_eq!(page.types(cx), [ORDERED_LIST; 2]);
+    page.press(cx, "secondary-shift-7");
+    assert_eq!(page.types(cx), [PARAGRAPH; 2]);
+    page.press(cx, "secondary-alt-2");
+    assert_eq!(page.types(cx), [HEADING; 2]);
+    page.press(cx, "secondary-alt-0");
+    assert_eq!(page.types(cx), [PARAGRAPH; 2]);
 }
 
+// Undo.
+
 #[gpui_kit::test]
-fn a_narrow_window_reflows_instead_of_clipping(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(editor::init);
-
-    let content = vec![riffly::editor::block::BlockContent::paragraph(
-        "A paragraph that is comfortably one row wide in a roomy window and has to \
-         take several rows in a narrow one, which is the case that used to leave \
-         blocks sized for a width they never got.",
-    )];
-    let mut view = None;
-    // Narrower than the 708px content column.
-    let handle = cx.open_window(size(px(420.), px(600.)), |window, cx| {
-        let editor = cx.new(|cx| RifflyEditor::with_content(content.clone(), window, cx));
-        view = Some(editor.clone());
-        Root::new(editor, window, cx)
-    });
-    let view = view.unwrap();
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-
-    cx.update(|cx| {
-        let editor = view.read(cx);
-        let id = editor.block_id_at(0).unwrap();
-        assert!(
-            editor.text_area_fits_text(id, cx),
-            "the block is shorter than its text in a narrow window"
-        );
-        assert_eq!(
-            editor.block_scroll_offset(id, cx).map(|p| f32::from(p.y)),
-            Some(0.),
-            "the block scrolled inside itself in a narrow window"
-        );
-    });
+fn undo_and_redo_restore_text_and_caret(cx: &mut TestAppContext) {
+    let page = open(cx, "start");
+    page.press(cx, "secondary-z");
+    assert_eq!(page.texts(cx), ["start"], "loading is not a step");
+    page.press(cx, "secondary-end");
+    page.write(cx, " more");
+    page.press(cx, "enter");
+    page.write(cx, "next");
+    page.press(cx, "secondary-z");
+    assert_eq!(page.texts(cx), ["start more", ""]);
+    page.press(cx, "secondary-z");
+    assert_eq!(page.texts(cx), ["start more"]);
+    assert_eq!(page.head(cx), (0, 10));
+    page.press(cx, "secondary-z");
+    assert_eq!(page.texts(cx), ["start"]);
+    page.press(cx, "secondary-shift-z secondary-y secondary-y");
+    assert_eq!(page.texts(cx), ["start more", "next"]);
+    page.press(cx, "secondary-z");
+    page.write(cx, "x");
+    page.press(cx, "secondary-y");
+    assert_eq!(page.texts(cx), ["start more", "x"], "a new edit clears the redo");
 }
 
-#[gpui_kit::test]
-fn a_drag_that_starts_at_the_left_of_the_text_still_selects_blocks(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-
-    // Press on the first glyph of the block, not in the middle of the row.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        let id = harness.editor.read(cx).block_id_at(0).unwrap();
-        let from = harness
-            .editor
-            .read(cx)
-            .block_bounds(id)
-            .expect("the block has laid out");
-        let to = window.find(("block", 2usize)).bounds();
-        window.drag(
-            gpui_kit::point(from.left() + px(2.), from.center().y),
-            to.center(),
-            cx,
-        );
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    assert_eq!(
-        cx.update(|cx| harness.editor.read(cx).selected_blocks().len()),
-        2
-    );
-}
+// Typed shortcuts and marks.
 
 #[gpui_kit::test]
-fn the_toolbar_sits_over_the_selected_text(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("a line to select", cx);
-    harness.press("secondary-a", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let id = editor.block_id_at(1).unwrap();
-        let text = editor.block_text_origin(id, cx).expect("laid out");
-        let anchor = editor.toolbar_anchor_for_test(cx).expect("a toolbar");
-        // Both are glyph coordinates, so they line up to the pixel.
-        assert!(
-            (anchor.x - text.x).abs() < px(2.),
-            "the toolbar hangs at {anchor:?}, the text starts at {text:?}"
-        );
-        assert!(
-            anchor.y < text.y,
-            "the toolbar is not above the text it belongs to"
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn the_toolbar_over_a_block_selection_lines_up_with_its_text(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("shift-up", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.has_block_selection());
-        let id = editor.selected_blocks()[0];
-        let text = editor.block_text_origin(id, cx).expect("laid out");
-        let anchor = editor.toolbar_anchor_for_test(cx).expect("a toolbar");
-        assert!(
-            (anchor.x - text.x).abs() < px(2.),
-            "the toolbar hangs at {anchor:?}, the block's text starts at {text:?}"
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn focus_leaving_the_blocks_takes_the_toolbar_with_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("some words", cx);
-    harness.press("enter", cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-
-    // Select text in the paragraph, then put the caret in a table cell.
-    harness.ui(cx, |window, cx| {
-        window.click(("block", 1usize), cx);
-        window.press("secondary-a", cx);
-    });
-    assert!(cx.update(|cx| harness.editor.read(cx).selection_toolbar_visible(cx)));
-
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(1).unwrap());
-    cx.update_window(harness.window, |_, window, cx| {
-        harness.editor.clone().update(cx, |editor, cx| {
-            editor.focus_cell(id, CellPosition::new(0, 0), window, cx)
-        });
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(
-            editor.focused_id().is_none(),
-            "a block still claims the caret after it moved into a table"
-        );
-        assert!(
-            !editor.selection_toolbar_visible(cx),
-            "the toolbar stayed over text the caret has left"
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn deleting_a_table_takes_its_cells_with_it(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    let id = cx.update(|cx| harness.editor.read(cx).block_id_at(0).unwrap());
-    assert!(cx.update(|cx| harness.editor.read(cx).grid(id).is_some()));
-
-    cx.update_window(harness.window, |_, window, cx| {
-        harness
-            .editor
-            .clone()
-            .update(cx, |editor, cx| editor.delete_active_block(window, cx));
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.grid(id).is_none(), "the grid outlived its block");
-        assert!(
-            editor.focused_cell().is_none(),
-            "a cell of the deleted table still holds the caret"
-        );
-    });
-}
-
-
-#[gpui_kit::test]
-fn typing_to_the_edge_of_the_column_never_leaves_a_block_short(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    // Type a word at a time up to and past the wrap point, checking after
-    // every word that the block still holds its text without scrolling.
-    for word in [
-        "typing", "prose", "that", "keeps", "going", "until", "it", "reaches", "the", "right",
-        "hand", "edge", "of", "the", "column", "and", "then", "wraps", "onto", "another", "row",
-        "and", "keeps", "going", "again",
+fn typed_shortcuts_make_blocks_and_marks(cx: &mut TestAppContext) {
+    for (typed, ty, text) in [
+        ("## Head", HEADING, "Head"),
+        ("1. first", ORDERED_LIST, "first"),
+        ("[ ] do", TASK_LIST, "do"),
+        ("> said", "blockquote", "said"),
     ] {
-        harness.type_text(word, cx);
-        harness.type_text(" ", cx);
-        cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            let id = editor.block_id_at(0).unwrap();
-            assert!(
-                editor.text_area_fits_text(id, cx),
-                "the block came up short after {word:?}"
-            );
-            assert_eq!(
-                editor.block_scroll_offset(id, cx).map(|p| f32::from(p.y)),
-                Some(0.),
-                "the block scrolled after {word:?}"
-            );
-        });
+        let page = empty(cx);
+        page.write(cx, typed);
+        assert_eq!(page.types(cx), [ty], "{typed}");
+        assert_eq!(page.texts(cx), [text], "{typed}");
     }
+    let page = empty(cx);
+    page.write(cx, "a **bold** and `code` b");
+    assert_eq!(page.texts(cx), ["a bold and code b"]);
+    assert!(page.marked(cx, 0, 2..6, MarkKind::Bold));
+    assert!(page.marked(cx, 0, 11..15, MarkKind::Code));
+    assert!(!page.marked(cx, 0, 16..17, MarkKind::Code));
 }
 
 #[gpui_kit::test]
-fn undo_keeps_a_comment_thread_pointing_at_its_block(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("worth discussing", cx);
-    harness.ui(cx, |window, cx| {
-        window.press("secondary-a", cx);
-        window.press("secondary-shift-m", cx);
-        window.input("look at this", cx);
-        window.press("enter", cx);
-    });
-    assert_eq!(
-        cx.update(|cx| harness.editor.read(cx).comment_threads().len()),
-        1,
-        "the comment was not posted"
-    );
-    harness.press("escape", cx);
-    let thread = cx.update(|cx| harness.editor.read(cx).comment_threads()[0].id());
-
-    // A structural change and an undo re-create every block.
-    harness.ui(cx, |window, cx| {
-        window.click(("block", 1usize), cx);
-        window.press("enter", cx);
-    });
-    harness.press("secondary-z", cx);
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        let kept = editor
-            .comment_thread(thread)
-            .expect("the thread survived the undo");
-        assert_eq!(kept.comments().len(), 1);
-        assert_eq!(
-            editor.index_of(kept.block()),
-            Some(0),
-            "the thread points at a block that is no longer in the document"
-        );
-    });
+fn mark_keys_work_on_a_selection_and_on_what_is_typed_next(cx: &mut TestAppContext) {
+    let page = open(cx, "plain words");
+    page.select(cx, 0, 0..5);
+    page.press(cx, "secondary-b secondary-i");
+    assert!(page.marked(cx, 0, 0..5, MarkKind::Bold) && page.marked(cx, 0, 0..5, MarkKind::Italic));
+    page.press(cx, "secondary-r");
+    assert!(!page.marked(cx, 0, 0..5, MarkKind::Bold));
+    page.press(cx, "secondary-end secondary-u");
+    page.write(cx, "!");
+    assert!(page.marked(cx, 0, 11..12, MarkKind::Underline));
+    assert!(!page.marked(cx, 0, 10..11, MarkKind::Underline));
 }
 
-// ---------------------------------------------------------------- theming
+#[gpui_kit::test]
+fn the_link_box_completes_and_removes_an_address(cx: &mut TestAppContext) {
+    let page = open(cx, "see here");
+    page.select(cx, 0, 4..8);
+    page.press(cx, "secondary-shift-k");
+    assert!(page.shown(cx, "link-box"));
+    page.write(cx, "example.com");
+    page.press(cx, "enter");
+    assert!(!page.shown(cx, "link-box"));
+    assert!(page.marked(cx, 0, 4..8, MarkKind::Link("https://example.com".into())));
+    page.select(cx, 0, 4..8);
+    page.press(cx, "secondary-shift-k secondary-a backspace enter");
+    assert_eq!(page.markdown(cx), "see here\n");
+    page.select(cx, 0, 4..8);
+    page.press(cx, "secondary-shift-k");
+    page.write(cx, "other.com");
+    page.press(cx, "escape");
+    assert_eq!(page.markdown(cx), "see here\n");
+    page.write(cx, "x");
+    assert_eq!(page.texts(cx), ["see x"], "the page has the focus and its selection again");
+}
 
-/// Open a document with a base font size of `font_size`, the way an
-/// application that wants a bigger or smaller editor would set it.
-fn setup_zoomed(cx: &mut TestAppContext, font_size: f32) -> (Harness, Vec<BlockId>) {
-    cx.update(gpui_kit::init);
-    cx.update(|cx| {
-        Theme::change(ThemeMode::Light, None, cx);
-        cx.global_mut::<Theme>().font_size = px(font_size);
-    });
-    cx.update(editor::init);
+// Clipboard.
 
-    let content = vec![
-        BlockContent::new(editor::types::HEADING, "Title")
-            .with_attrs(riffly::editor::BlockAttrs::level(1)),
-        BlockContent::paragraph("A paragraph of prose that is long enough to wrap in the column."),
-        BlockContent::new(editor::types::BULLET_LIST, "An item"),
-    ];
-    let mut view = None;
-    let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
-        let editor = cx.new(|cx| RifflyEditor::with_content(content.clone(), window, cx));
-        view = Some(editor.clone());
-        Root::new(editor, window, cx)
-    });
-    let harness = Harness {
-        editor: view.unwrap(),
-        window: handle.into(),
+#[gpui_kit::test]
+fn copying_gives_plain_text_inside_and_markdown_across(cx: &mut TestAppContext) {
+    let page = open(cx, "Hello world\n\nmiddle\n\nGoodbye now");
+    page.select(cx, 0, 6..11);
+    page.press(cx, "secondary-c");
+    assert_eq!(page.copied(cx), "world");
+    page.caret_to(cx, 0, 6);
+    page.press(cx, "shift-down shift-down shift-home");
+    for _ in 0..7 {
+        page.press(cx, "shift-right");
+    }
+    page.press(cx, "secondary-c");
+    let copied = page.copied(cx);
+    assert!(copied == "world\n\nmiddle\n\nGoodbye", "{copied:?}");
+    page.press(cx, "secondary-x");
+    assert_eq!(page.texts(cx), ["Hello  now"]);
+    page.press(cx, "secondary-z");
+    assert_eq!(page.texts(cx).len(), 3);
+}
+
+#[gpui_kit::test]
+fn pasting_one_line_is_inline_and_several_are_paragraphs(cx: &mut TestAppContext) {
+    let page = open(cx, "ab");
+    page.caret_to(cx, 0, 1);
+    page.paste(cx, "日本");
+    assert_eq!(page.texts(cx), ["a日本b"]);
+    let page = empty(cx);
+    page.paste(cx, "# Title\r\n- item\r\nplain");
+    assert_eq!(page.types(cx), [HEADING, BULLET_LIST, PARAGRAPH]);
+    assert_eq!(page.texts(cx), ["Title", "item", "plain"]);
+}
+
+#[gpui_kit::test]
+fn a_copied_paragraph_pastes_with_its_type(cx: &mut TestAppContext) {
+    let page = open(cx, "## Head\n\ntext\n");
+    page.caret_to(cx, 0, 2);
+    page.press(cx, "secondary-shift-c");
+    assert_eq!(page.copied(cx).trim_end(), "## Head");
+}
+
+// Menus.
+
+#[gpui_kit::test]
+fn the_command_menu_filters_and_turns_the_paragraph(cx: &mut TestAppContext) {
+    let page = open(cx, "text");
+    page.press(cx, "secondary-end secondary-/");
+    assert_eq!(page.texts(cx), ["text /"], "a space keeps it off the text");
+    assert!(page.shown(cx, "menu"));
+    let (menu, caret) = (page.ui(cx, |_, w, _| w.find("menu").bounds()), page.caret(cx));
+    assert!(menu.top() >= caret.bottom(), "it hangs under the caret");
+    page.write(cx, "H1");
+    page.press(cx, "enter");
+    assert!(!page.shown(cx, "menu"));
+    assert_eq!(page.types(cx), [HEADING]);
+    assert_eq!(page.texts(cx)[0].trim_end(), "text");
+}
+
+#[gpui_kit::test]
+fn a_typed_slash_is_a_character(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.write(cx, "/head");
+    assert!(!page.shown(cx, "menu"));
+    page.press(cx, "enter");
+    assert_eq!(page.texts(cx), ["/head", ""]);
+}
+
+#[gpui_kit::test]
+fn a_menu_closes_on_escape_no_match_and_a_moved_caret(cx: &mut TestAppContext) {
+    let page = open(cx, "above\n\n");
+    page.press(cx, "secondary-end enter secondary-/ escape");
+    assert!(!page.shown(cx, "menu"));
+    assert_eq!(page.texts(cx).last().unwrap(), "/");
+    page.press(cx, "backspace secondary-/");
+    page.write(cx, "zzz");
+    assert!(!page.shown(cx, "menu"));
+    page.press(cx, "enter secondary-/");
+    assert!(page.shown(cx, "menu"));
+    page.press(cx, "left");
+    assert!(!page.shown(cx, "menu"));
+}
+
+#[gpui_kit::test]
+fn the_emoji_and_mention_menus_insert_what_is_chosen(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.write(cx, "go :");
+    assert!(!page.shown(cx, "menu"), "a colon alone shows nothing");
+    page.write(cx, "rocket");
+    page.press(cx, "enter");
+    assert_eq!(page.texts(cx)[0].trim_end(), "go 🚀");
+    let page = empty(cx);
+    page.write(cx, "@");
+    assert!(page.shown(cx, "menu"));
+    page.press(cx, "down enter");
+    assert_eq!(page.texts(cx), ["@Alan Turing "]);
+    page.press(cx, "secondary-a backspace");
+    page.write(cx, "me@");
+    assert!(!page.shown(cx, "menu"), "not inside a word");
+}
+
+#[gpui_kit::test]
+fn the_table_command_leaves_a_paragraph_after_it(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.press(cx, "secondary-/");
+    page.write(cx, "table");
+    page.press(cx, "enter");
+    assert_eq!(page.types(cx), [TABLE, PARAGRAPH]);
+    assert_eq!(page.read(cx, |e| {
+        let rows = &e.page().blocks()[0].rows;
+        (rows.len(), rows[0].len())
+    }), (3, 3));
+}
+
+// Toolbar.
+
+#[gpui_kit::test]
+fn the_toolbar_stands_over_the_selection_and_keeps_it(cx: &mut TestAppContext) {
+    let page = open(cx, "first\n\nsecond\n\nthird\n\nsome text to mark");
+    assert!(!page.shown(cx, "toolbar"));
+    page.select(cx, 3, 5..9);
+    let bar = page.ui(cx, |_, window, _| window.find("toolbar").bounds());
+    let left = page.read(cx, |e| e.caret_at(e.page().selection().anchor)).unwrap();
+    assert!(bar.bottom() <= left.top());
+    assert!((bar.left() - left.left()).abs() <= px(2.));
+    page.click(cx, "mark-bold");
+    assert!(page.marked(cx, 3, 5..9, MarkKind::Bold));
+    assert_eq!((page.anchor(cx), page.head(cx)), ((3, 5), (3, 9)));
+    page.write(cx, "x");
+    assert_eq!(page.texts(cx)[3], "some x to mark", "the page still has the focus");
+}
+
+#[gpui_kit::test]
+fn the_toolbar_goes_below_without_room_and_away_for_a_box(cx: &mut TestAppContext) {
+    let page = open(cx, "some text\n\n```\ncode\n```");
+    page.select(cx, 0, 0..4);
+    let bar = page.ui(cx, |_, window, _| window.find("toolbar").bounds());
+    let caret = page.caret(cx);
+    assert!(bar.bottom() <= caret.top() || bar.top() >= caret.bottom());
+    assert!(bar.top() >= px(0.));
+    page.click(cx, "link");
+    assert!(page.shown(cx, "link-box") && !page.shown(cx, "toolbar"));
+    page.press(cx, "escape");
+    page.select(cx, 1, 0..4);
+    assert!(!page.shown(cx, "toolbar"), "not in code");
+}
+
+#[gpui_kit::test]
+fn the_toolbar_stays_on_the_page_when_all_of_it_is_selected(cx: &mut TestAppContext) {
+    let source = vec!["a line of text"; 80].join("\n\n");
+    let page = open_sized(cx, markdown::parse(&source), 900., 500.);
+    let on_page = |cx: &mut TestAppContext, id: &'static str| {
+        let found = page.ui(cx, |_, window, _| window.find(id).bounds());
+        assert!(found.top() >= px(0.) && found.bottom() <= px(500.), "{id}: {found:?}");
+        found
     };
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    let ids = cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        (0..editor.block_count())
-            .filter_map(|ix| editor.block_id_at(ix))
-            .collect()
-    });
-    (harness, ids)
+    page.press(cx, "secondary-end secondary-a");
+    on_page(cx, "toolbar");
+    for button in ["turn-into", "color", "more"] {
+        page.click(cx, button);
+        let (bar, list) = (on_page(cx, "toolbar"), on_page(cx, "toolbar-list"));
+        assert!(list.top() >= bar.bottom() || list.bottom() <= bar.top(), "{button}");
+        page.click(cx, button);
+    }
 }
 
 #[gpui_kit::test]
-fn the_base_font_size_scales_the_whole_document(cx: &mut TestAppContext) {
-    let mut sizes = Vec::new();
-    for base in [16., 24.] {
-        let (harness, ids) = setup_zoomed(cx, base);
-        let trailing = harness.ui(cx, |window, _cx| {
-            f32::from(window.find("trailing-space").bounds().size.height)
-        });
-        let measured = cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            let heading = editor.block_bounds(ids[0]).expect("the heading laid out");
-            let paragraph = editor.block_bounds(ids[1]).expect("the paragraph laid out");
-            // The marker sits inside the block, so the distance between a
-            // paragraph's text and a list item's is measured at the glyphs.
-            let prose = editor.input_geometry(ids[1], cx).expect("prose laid out");
-            let item = editor.input_geometry(ids[2], cx).expect("item laid out");
-            (
-                f32::from(heading.size.height),
-                f32::from(paragraph.origin.y - heading.origin.y),
-                item.4 - prose.4,
-                trailing,
-            )
-        });
-        sizes.push(measured);
-    }
+fn the_toolbar_turns_and_colors(cx: &mut TestAppContext) {
+    let page = open(cx, "some text");
+    page.select(cx, 0, 0..4);
+    page.click(cx, "turn-into");
+    assert!(page.shown(cx, "toolbar-list"));
+    page.press(cx, "escape");
+    page.select(cx, 0, 0..4);
+    page.click(cx, "more");
+    page.click(cx, "mark-superscript");
+    assert!(page.marked(cx, 0, 0..4, MarkKind::Superscript));
+}
 
-    let (small, large) = (sizes[0], sizes[1]);
-    let ratio = 24. / 16.;
-    for (a, b, what) in [
-        (small.0, large.0, "the heading's height"),
-        (small.1, large.1, "the space under the heading"),
-        (small.2, large.2, "the indent of a list item"),
-        (small.3, large.3, "the space under the last block"),
-    ] {
+// The right-click menu.
+
+#[gpui_kit::test]
+fn a_right_click_moves_the_caret_and_its_menu_works_by_keys(cx: &mut TestAppContext) {
+    let page = open(cx, "one two\n\nthree");
+    let (inside, other) = (page.spot(cx, 0, 2), page.spot(cx, 1, 5));
+    page.select(cx, 0, 0..4);
+    page.mouse(cx, MouseButton::Right, inside, 1, false);
+    assert!(page.read(cx, |e| e.context_menu_is_open()));
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 0), (0, 4)));
+    page.press(cx, "down enter");
+    assert_eq!(page.texts(cx), ["two", "three"]);
+    assert_eq!(page.copied(cx), "one ");
+    page.mouse(cx, MouseButton::Right, other, 1, false);
+    page.press(cx, "escape");
+    assert!(!page.read(cx, |e| e.context_menu_is_open()));
+    page.write(cx, "!");
+    assert_eq!(page.texts(cx), ["two", "three!"]);
+}
+
+#[gpui_kit::test]
+fn the_right_click_menu_opens_its_submenus_by_keys(cx: &mut TestAppContext) {
+    let page = open(cx, "one two");
+    let at = page.spot(cx, 0, 2);
+    page.mouse(cx, MouseButton::Right, at, 1, false);
+    // Turn into is the sixth command, Heading 1 its second.
+    page.press(cx, "down down down down down down right down enter");
+    assert_eq!(page.types(cx), [HEADING]);
+    assert!(!page.read(cx, |e| e.context_menu_is_open()));
+    page.write(cx, "!");
+    assert_eq!(page.texts(cx), ["on!e two"], "the page has the focus again");
+}
+
+// Comments.
+
+#[gpui_kit::test]
+fn a_comment_is_posted_and_opened_again_by_a_click(cx: &mut TestAppContext) {
+    let page = open(cx, "read this part\n\nmore");
+    let (inside, outside) = (page.spot(cx, 0, 7), page.spot(cx, 1, 2));
+    page.select(cx, 0, 5..9);
+    page.press(cx, "secondary-shift-m");
+    assert!(page.shown(cx, "comment-box") && !page.shown(cx, "toolbar"));
+    page.write(cx, "why?");
+    page.press(cx, "enter");
+    assert!(page.shown(cx, "comment-box"), "posting keeps it open");
+    assert!(page.ui(cx, |_, w, _| w.try_find(("comment-message", 0usize)).is_some()));
+    assert_eq!(page.threads(cx), [(0, "this".to_owned())]);
+    page.click_text(cx, outside);
+    assert!(!page.shown(cx, "comment-box"));
+    page.click_text(cx, inside);
+    assert!(page.shown(cx, "comment-box"));
+    page.click(cx, "resolve-thread");
+    assert!(!page.shown(cx, "comment-box"));
+    assert_eq!(page.threads(cx), []);
+    assert_eq!(page.markdown(cx), "read this part\n\nmore\n", "threads are not saved");
+}
+
+#[gpui_kit::test]
+fn a_comment_without_a_message_is_discarded(cx: &mut TestAppContext) {
+    let page = open(cx, "read this part");
+    page.select(cx, 0, 5..9);
+    page.press(cx, "secondary-shift-m escape");
+    assert!(!page.shown(cx, "comment-box"));
+    assert_eq!(page.threads(cx), []);
+    assert_eq!((page.anchor(cx), page.head(cx)), ((0, 5), (0, 9)));
+    page.write(cx, "that");
+    assert_eq!(page.texts(cx), ["read that part"]);
+}
+
+#[gpui_kit::test]
+fn next_and_previous_comment_wrap_and_threads_follow_the_text(cx: &mut TestAppContext) {
+    let page = open(cx, "alpha\n\nbeta\n\ngamma");
+    for ix in [0, 2] {
+        page.select(cx, ix, 0..5);
+        page.press(cx, "secondary-shift-m");
+        page.write(cx, "note");
+        page.press(cx, "enter escape");
+    }
+    page.caret_to(cx, 1, 0);
+    page.press(cx, "secondary-alt-n");
+    assert!(page.shown(cx, "comment-box"));
+    let first = page.head(cx).0;
+    page.press(cx, "secondary-alt-n");
+    let second = page.head(cx).0;
+    assert_ne!(first, second);
+    page.press(cx, "secondary-alt-n");
+    assert_eq!(page.head(cx).0, first, "it wraps around");
+    page.press(cx, "secondary-alt-p");
+    assert_eq!(page.head(cx).0, second);
+    page.press(cx, "escape");
+    page.caret_to(cx, 0, 2);
+    page.press(cx, "enter");
+    assert!(page.threads(cx).iter().any(|(ix, text)| *ix == 1 && text == "pha"));
+    page.press(cx, "secondary-z");
+    assert_eq!(page.threads(cx), [(0, "alpha".to_owned()), (2, "gamma".to_owned())]);
+}
+
+// Code, tables, images.
+
+#[gpui_kit::test]
+fn code_takes_text_as_it_is_and_two_empty_lines_leave_it(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.press(cx, "secondary-alt-c");
+    page.write(cx, "**a** :rocket");
+    assert!(!page.shown(cx, "menu"));
+    assert_eq!(page.texts(cx), ["**a** :rocket"]);
+    page.press(cx, "home tab");
+    assert!(page.texts(cx)[0].starts_with([' ', '\t']));
+    page.press(cx, "shift-tab end enter");
+    page.paste(cx, "# x\n- y");
+    assert_eq!(page.texts(cx), ["**a** :rocket\n# x\n- y"]);
+    page.press(cx, "enter enter enter");
+    page.write(cx, "out");
+    assert_eq!(page.types(cx), [CODE_BLOCK, PARAGRAPH]);
+    assert_eq!(page.texts(cx), ["**a** :rocket\n# x\n- y", "out"]);
+}
+
+#[gpui_kit::test]
+fn a_table_is_typed_in_cell_by_cell(cx: &mut TestAppContext) {
+    let page = open(cx, "| a | b |\n| --- | --- |\n| 1 | 2 |\n\nafter");
+    page.caret_to(cx, 1, 0);
+    page.press(cx, "up");
+    let cell = page.read(cx, |e| e.page().cell());
+    assert_eq!(cell.map(|(ix, _)| ix), Some(0));
+    page.press(cx, "shift-tab shift-tab shift-tab shift-tab end");
+    page.write(cx, "A");
+    page.press(cx, "tab end");
+    page.write(cx, "B");
+    page.press(cx, "enter");
+    page.write(cx, "C");
+    let rows = |page: &Harness, cx: &mut TestAppContext| {
+        page.read(cx, |e| e.page().blocks()[0].rows.clone())
+    };
+    assert_eq!(rows(&page, cx)[0], ["aA", "bB\nC"]);
+    page.press(cx, "tab home backspace");
+    assert_eq!(rows(&page, cx)[1], ["1", "2"], "Backspace at a cell's start does nothing");
+    page.press(cx, "tab tab");
+    page.write(cx, "new");
+    assert_eq!(rows(&page, cx).len(), 3);
+    assert_eq!(rows(&page, cx)[2][0], "new");
+    page.press(cx, "secondary-alt-]");
+    assert_eq!(rows(&page, cx)[0].len(), 3);
+    page.press(cx, "secondary-alt-shift-backspace secondary-alt-backspace");
+    let left = rows(&page, cx);
+    assert_eq!((left.len(), left[0].len()), (2, 2));
+}
+
+#[gpui_kit::test]
+fn composing_in_a_cell_grows_its_row(cx: &mut TestAppContext) {
+    let page = open_sized(cx, vec![table_content(&[["a", "b"], ["1", "2"]])], 420., 700.);
+    page.edit(cx, |editor, window, cx| editor.focus_last_block(window, cx));
+    page.press(cx, "secondary-home");
+    if page.read(cx, |e| e.page().cell()).is_none() {
+        page.press(cx, "down");
+    }
+    let height = page.block(cx, 0).size.height;
+    page.compose(cx, &"かな".repeat(30));
+    assert!(page.block(cx, 0).size.height > height);
+    page.commit(cx, "漢字");
+    assert!(page.markdown(cx).contains("漢字"));
+    assert_eq!(page.block(cx, 0).size.height, height);
+}
+
+#[gpui_kit::test]
+fn escape_in_a_cell_selects_the_table(cx: &mut TestAppContext) {
+    let page = open(cx, "| a | b |\n| --- | --- |\n| 1 | 2 |\n\nafter");
+    page.caret_to(cx, 1, 0);
+    page.press(cx, "up escape backspace");
+    assert!(!page.types(cx).iter().any(|ty| ty == TABLE));
+    assert!(page.texts(cx).contains(&"after".to_owned()));
+}
+
+#[gpui_kit::test]
+fn an_image_without_a_source_is_a_box_to_click(cx: &mut TestAppContext) {
+    let page = empty(cx);
+    page.press(cx, "secondary-shift-i");
+    assert_eq!(page.types(cx), [IMAGE, PARAGRAPH]);
+    let rem = page.editor.read_with(cx, |_, cx| cx.editor_theme().rems(1.));
+    let id = page.read(cx, |e| e.block_id_at(0)).unwrap();
+    let height = page.ui(cx, |_, window, _| {
+        window.within(("block", id.0)).find("image-upload").bounds().size.height
+    });
+    assert_eq!(height, rem * 7.5);
+}
+
+#[gpui_kit::test]
+fn a_page_with_a_picture_that_cannot_be_read_is_still_drawn_and_edited(cx: &mut TestAppContext) {
+    let page = open(cx, "before\n\n![a cat](missing/cat.png)\n\nafter");
+    assert_eq!(page.types(cx), [PARAGRAPH, IMAGE, PARAGRAPH]);
+    let first = page.block(cx, 1);
+    assert!(first.size.height > px(0.));
+    page.caret_to(cx, 2, 5);
+    page.write(cx, "!");
+    assert_eq!(page.texts(cx)[2], "after!");
+    assert_eq!(page.block(cx, 1), first, "the picture stays where it was");
+    assert!(page.block(cx, 2).top() >= first.bottom());
+}
+
+#[gpui_kit::test]
+fn a_rule_goes_after_a_paragraph_with_text(cx: &mut TestAppContext) {
+    let page = open(cx, "text");
+    page.press(cx, "secondary-end secondary-alt-h");
+    assert_eq!(page.types(cx), [PARAGRAPH, HORIZONTAL_RULE, PARAGRAPH]);
+    assert_eq!(page.head(cx).0, 2);
+}
+
+// Layout.
+
+/// Every paragraph holds the last line of its text and none overlaps the next.
+fn assert_holds_its_text(page: &Harness, cx: &mut TestAppContext, what: &str) {
+    let count = page.read(cx, |e| e.block_count());
+    for ix in 0..count {
+        let len = page.texts(cx)[ix].len();
+        page.caret_to(cx, ix, len);
+        let (caret, bounds) = (page.caret(cx), page.block(cx, ix));
         assert!(
-            (b / a - ratio).abs() < 0.12,
-            "{what} went from {a} to {b}, which is not the {ratio}x the base changed by"
+            caret.bottom() <= bounds.bottom() + px(0.5) && caret.top() >= bounds.top() - px(0.5),
+            "{what}: the end of paragraph {ix} at {caret:?} is outside {bounds:?}"
         );
-    }
-}
-
-#[gpui_kit::test]
-fn a_zoomed_document_still_holds_its_text(cx: &mut TestAppContext) {
-    let (harness, ids) = setup_zoomed(cx, 24.);
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        for id in &ids {
-            assert!(
-                editor.text_area_fits_text(*id, cx),
-                "a block came up short at a bigger base size"
-            );
+        if ix + 1 < count {
+            let next = page.read(cx, |e| e.block_bounds(ix + 1)).unwrap();
+            assert!(next.top() >= bounds.bottom(), "{what}: {ix} runs into the next");
         }
-    });
-}
-
-#[gpui_kit::test]
-fn an_application_can_restyle_the_editor(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    let before = cx.update(|cx| f32::from(EditorTheme::global(cx).page_width));
-
-    cx.update(|cx| {
-        EditorTheme::customize(cx, |theme, _| {
-            theme.page_width = theme.rems(30.);
-            theme.comment_fill = gpui_kit::red();
-        });
-    });
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-
-    let after = cx.update(|cx| f32::from(EditorTheme::global(cx).page_width));
-    assert_ne!(before, after);
-    assert_eq!(after, 480.);
-
-    // A theme change re-derives the tokens; the customization survives it.
-    cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    cx.update(|cx| {
-        let theme = EditorTheme::global(cx);
-        assert_eq!(f32::from(theme.page_width), 480.);
-        assert_eq!(theme.comment_fill, gpui_kit::red());
-    });
-}
-
-#[gpui_kit::test]
-fn switching_to_dark_repaints_the_document(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    let light = cx.update(|cx| EditorTheme::global(cx).code_foreground);
-
-    cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-
-    cx.update(|cx| {
-        let theme = EditorTheme::global(cx);
-        assert_ne!(theme.code_foreground, light, "the palette did not follow");
-        assert_eq!(
-            theme.code_block_background.a,
-            gpui_kit::component::Theme::global(cx).muted.opacity(0.45).a,
-            "a surface kept a light-theme value"
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn the_zoom_keys_resize_the_document(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    cx.update(editor::theme::init_appearance_actions);
-    harness.type_text("prose", cx);
-
-    let measure = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            let id = editor.block_id_at(0).unwrap();
-            f32::from(editor.block_bounds(id).unwrap().size.height)
-        })
-    };
-    let before = measure(cx);
-
-    harness.press("secondary-=", cx);
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    let bigger = measure(cx);
-    assert!(
-        bigger > before,
-        "the block did not grow with the base size ({before} → {bigger})"
-    );
-    assert_eq!(cx.update(|cx| f32::from(Theme::global(cx).font_size)), 18.);
-
-    harness.press("secondary-0", cx);
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    assert_eq!(measure(cx), before, "the reset did not put the size back");
-
-    // The appearance action swaps the palette without losing the size.
-    cx.update(|cx| editor::theme::set_base_size(20., cx));
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    harness.press("secondary-shift-l", cx);
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-    cx.update(|cx| {
-        assert!(Theme::global(cx).mode.is_dark());
-        assert_eq!(f32::from(Theme::global(cx).font_size), 20.);
-        assert_eq!(f32::from(EditorTheme::global(cx).rem), 20.);
-    });
-}
-
-#[gpui_kit::test]
-fn the_template_palette_survives_an_appearance_change(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    cx.update(|cx| {
-        editor::theme::apply_template_palette(cx).expect("the template palette loaded")
-    });
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-
-    cx.update(|cx| {
-        let kit = Theme::global(cx);
-        assert!(!kit.mode.is_dark());
-        assert_eq!(kit.background, gpui_kit::rgb(0xffffff).into(), "page");
-        assert_eq!(
-            EditorTheme::global(cx).highlight_fill(Some(riffly::editor::HighlightColor::Yellow)),
-            gpui_kit::rgb(0xfbf3db).into(),
-            "the yellow highlight"
-        );
-    });
-
-    cx.update(editor::theme::toggle_appearance);
-    harness.ui(cx, |window, cx| window.render_frame(cx));
-
-    cx.update(|cx| {
-        let kit = Theme::global(cx);
-        assert!(kit.mode.is_dark());
-        assert_eq!(kit.background, gpui_kit::rgb(0x191919).into(), "dark page");
-        assert_eq!(
-            EditorTheme::global(cx).highlight_fill(Some(riffly::editor::HighlightColor::Yellow)),
-            gpui_kit::rgb(0x564328).into(),
-            "the dark yellow highlight"
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn the_document_settles_and_stops_moving(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("a paragraph that sits still", cx);
-
-    let mut frames = Vec::new();
-    for _ in 0..12 {
-        harness.ui(cx, |window, cx| window.render_frame(cx));
-        frames.push(cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            let id = editor.block_id_at(0).unwrap();
-            editor.input_geometry(id, cx)
-        }));
     }
-    let settled: Vec<_> = frames[6..].to_vec();
-    assert!(
-        settled.windows(2).all(|pair| pair[0] == pair[1]),
-        "the block never stopped moving: {settled:#?}"
-    );
+}
+
+fn mixed() -> Vec<BlockContent> {
+    let long = "Some words to wrap 日本語の長い文章です。".repeat(4);
+    vec![
+        BlockContent::new(HEADING, &long).with_attrs(BlockAttrs::level(1)),
+        BlockContent::paragraph(format!("   {long}")),
+        BlockContent::new(BULLET_LIST, &long),
+        BlockContent::new(BULLET_LIST, &long).with_indent(2),
+        BlockContent::new(CALLOUT, &long),
+        BlockContent::new(CODE_BLOCK, "fn main() {\n    let x = 1;\n}")
+            .with_attrs(BlockAttrs::language("rust")),
+        BlockContent::paragraph("end"),
+    ]
 }
 
 #[gpui_kit::test]
-fn comments_are_walked_resolved_and_deleted_from_the_keyboard(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("first", cx);
-    harness.press("enter", cx);
-    harness.type_text("second", cx);
-    for (ix, len, body) in [(0usize, 5usize, "one"), (1, 6, "two")] {
-        harness.ui(cx, |window, cx| {
-            harness
-                .editor
-                .update(cx, |editor, cx| editor.select_text_in_block(ix, 0..len, window, cx))
-        });
-        harness.press("secondary-shift-m", cx);
-        harness.type_text(body, cx);
-        harness.press("enter", cx);
-        harness.press("escape", cx);
-    }
-    let ids: Vec<_> = cx.update(|cx| {
-        harness.editor.read(cx).comment_threads().iter().map(|t| t.id()).collect()
-    });
-    assert_eq!(ids.len(), 2);
-    let open = |cx: &mut TestAppContext| cx.update(|cx| harness.editor.read(cx).open_thread());
-
-    harness.ui(cx, |window, cx| {
-        harness
-            .editor
-            .update(cx, |editor, cx| editor.select_text_in_block(0, 0..0, window, cx))
-    });
-    harness.press("secondary-alt-n", cx);
-    assert_eq!(open(cx), Some(ids[0]));
-    harness.press("secondary-alt-n", cx);
-    assert_eq!(open(cx), Some(ids[1]));
-    harness.press("secondary-alt-n", cx);
-    assert_eq!(open(cx), Some(ids[0]), "next wraps to the first comment");
-    harness.press("secondary-alt-p", cx);
-    assert_eq!(open(cx), Some(ids[1]), "previous wraps to the last comment");
-
-    harness.press("secondary-alt-r", cx);
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.comment_thread(ids[1]).unwrap().is_resolved());
-        assert!(editor.open_thread().is_none());
-    });
-
-    // Ctrl+Alt+M opens the thread under the caret; Ctrl+Alt+Shift+M deletes it.
-    harness.ui(cx, |window, cx| {
-        harness
-            .editor
-            .update(cx, |editor, cx| editor.select_text_in_block(0, 2..2, window, cx))
-    });
-    harness.press("secondary-alt-m", cx);
-    assert_eq!(open(cx), Some(ids[0]));
-    harness.press("secondary-alt-shift-m", cx);
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.comment_thread(ids[0]).is_none());
-        assert!(editor.content()[0].marks.is_empty());
-    });
-}
-
-#[gpui_kit::test]
-fn ctrl_enter_ticks_a_to_do(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("[] ship it", cx);
-    assert_eq!(harness.types(cx), vec!["taskList"]);
-    let checked = |cx: &mut TestAppContext| {
-        cx.update(|cx| harness.editor.read(cx).content()[0].attrs.checked)
-    };
-    harness.press("secondary-enter", cx);
-    assert!(checked(cx));
-    harness.press("secondary-enter", cx);
-    assert!(!checked(cx));
-    assert_eq!(harness.texts(cx), vec!["ship it"], "the text is left alone");
-}
-
-#[gpui_kit::test]
-fn table_rows_and_columns_are_added_from_the_keyboard(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.slash("table", cx);
-    harness.press("enter", cx);
-    let shape = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            let id = editor.block_id_at(0).unwrap();
-            let grid = editor.grid(id).unwrap();
-            (grid.rows(), grid.columns())
-        })
-    };
-    let (rows, columns) = shape(cx);
-    harness.press("secondary-alt-enter", cx);
-    assert_eq!(shape(cx), (rows + 1, columns));
-    harness.press("secondary-alt-]", cx);
-    assert_eq!(shape(cx), (rows + 1, columns + 1));
-    harness.press("secondary-alt-backspace", cx);
-    assert_eq!(shape(cx), (rows, columns + 1));
-}
-
-/// An IME shows the text being composed in the input before it reports a
-/// change. Long Japanese text being typed has to grow its block as it goes,
-/// or the block's input scrolls inside itself and shows a scroll bar.
-#[gpui_kit::test]
-fn text_being_composed_grows_its_block(cx: &mut TestAppContext) {
-    use gpui_kit::EntityInputHandler as _;
-    let harness = setup(cx);
-    let composing = "これは日本語の長い段落で、自動的に折り返されるかどうかを確かめるための文章です。".repeat(6);
-
-    let (id, input) = cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        (editor.block_id_at(0).unwrap(), editor.block_input(0).unwrap())
-    });
-    let height_before = cx.update(|cx| harness.editor.read(cx).block_bounds(id).unwrap().size.height);
-
-    harness.ui(cx, |window, cx| {
-        input.update(cx, |input, cx| {
-            input.replace_and_mark_text_in_range(None, &composing, None, window, cx)
-        });
-    });
-    for _ in 0..4 {
-        harness.ui(cx, |window, cx| window.render_frame(cx));
-    }
-
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert_eq!(editor.content()[0].text, "", "nothing is committed yet");
-        // The block is sized for the composed text: the real app cannot fall
-        // back on measuring rows the input has scrolled out of view.
-        assert!(editor.block_rows(0) > 2, "rows counted: {}", editor.block_rows(0));
-        let height = editor.block_bounds(id).unwrap().size.height;
-        assert!(height > height_before * 2., "the block grew: {height_before:?} → {height:?}");
-        assert!(editor.text_area_fits_text(id, cx), "the composed text fits its block");
-        assert_eq!(
-            editor.block_scroll_offset(id, cx).unwrap().y,
-            gpui_kit::px(0.),
-            "the input does not scroll"
-        );
-    });
-
-    // Cancelling the composition gives the room back.
-    harness.ui(cx, |window, cx| {
-        input.update(cx, |input, cx| input.replace_and_mark_text_in_range(None, "", None, window, cx));
-    });
-    for _ in 0..4 {
-        harness.ui(cx, |window, cx| window.render_frame(cx));
-    }
-    let height_after = cx.update(|cx| harness.editor.read(cx).block_bounds(id).unwrap().size.height);
-    assert_eq!(height_after, height_before);
-    cx.update(|cx| assert_eq!(harness.editor.read(cx).block_rows(0), 1));
-}
-
-#[gpui_kit::test]
-fn only_a_blank_page_shows_a_hint(cx: &mut TestAppContext) {
-    let hints = |harness: &Harness, cx: &mut TestAppContext| -> Vec<String> {
-        harness.ui(cx, |_, _| {});
-        cx.update(|cx| {
-            let editor = harness.editor.read(cx);
-            (0..editor.block_count())
-                .map(|ix| editor.block_input(ix).unwrap().read(cx).presentation().placeholder().to_string())
-                .collect()
-        })
-    };
-
-    // A new document is one empty paragraph, and it says what to do.
-    let harness = setup(cx);
-    assert_eq!(hints(&harness, cx), ["Start writing…"]);
-
-    // Once there is a document, empty lines stay blank wherever the caret
-    // goes, so nothing comes and goes as it moves.
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    assert_eq!(hints(&harness, cx), ["", ""]);
-    harness.press("up", cx);
-    assert_eq!(hints(&harness, cx), ["", ""]);
-
-    // Back to a blank page, the hint returns.
-    harness.press("down", cx);
-    harness.press("backspace", cx);
-    harness.press("ctrl-a", cx);
-    harness.press("backspace", cx);
-    assert_eq!(harness.texts(cx), [""]);
-    assert_eq!(hints(&harness, cx), ["Start writing…"]);
-
-    // A heading always names itself.
-    harness.type_text("# ", cx);
-    harness.press("enter", cx);
-    assert_eq!(hints(&harness, cx), ["Heading 1", ""]);
-}
-
-#[gpui_kit::test]
-fn a_paragraph_led_by_spaces_keeps_still(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(editor::init);
-
-    // Leading spaces give the wrapper a break before the first word, so a
-    // line just too long to fit can wrap there; try lengths around the edge.
-    for n in 20..90 {
-        let text = format!("  OF{}", "あ".repeat(n));
-        let content = vec![BlockContent::paragraph(text), BlockContent::paragraph("")];
-        let mut view = None;
-        let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
-            let editor = cx.new(|cx| RifflyEditor::with_content(content.clone(), window, cx));
-            view = Some(editor.clone());
-            Root::new(editor, window, cx)
-        });
-        let harness = Harness {
-            editor: view.unwrap(),
-            window: handle.into(),
-        };
-        let last = harness.editor.read_with(cx, |e, cx| e.block_focus_handle(1, cx).unwrap());
-        harness.ui(cx, |window, cx| window.focus(&last, cx));
-
-        let look = |cx: &mut TestAppContext| {
-            harness.ui(cx, |window, _| window.refresh());
-            cx.update(|cx| {
-                let editor = harness.editor.read(cx);
-                let id = editor.block_id_at(0).unwrap();
-                assert!(editor.text_area_fits_text(id, cx), "{n}: cut short");
-                (
-                    editor.block_rows(0),
-                    editor.input_geometry(id, cx),
-                    editor.block_scroll_offset(id, cx),
-                )
-            })
-        };
-        let first = look(cx);
-        for frame in 0..4 {
-            assert_eq!(look(cx), first, "{n}: frame {frame} moved the paragraph");
+fn a_paragraph_is_as_high_as_its_text_at_every_zoom_and_width(cx: &mut TestAppContext) {
+    for width in [420., 1100.] {
+        let page = open_sized(cx, mixed(), width, 2400.);
+        page.ui(cx, |_, window, cx| window.dispatch_action(Box::new(ZoomReset), cx));
+        for _ in 0..4 {
+            page.ui(cx, |_, window, cx| window.dispatch_action(Box::new(ZoomOut), cx));
         }
-        assert_eq!(first.2.map(|o| o.y), Some(px(0.)), "{n}: scrolled inside");
+        for step in 0..7 {
+            assert_holds_its_text(&page, cx, &format!("{width} px, step {step}"));
+            page.ui(cx, |_, window, cx| window.dispatch_action(Box::new(ZoomIn), cx));
+        }
     }
 }
 
 #[gpui_kit::test]
-fn a_click_puts_the_caret_in_an_empty_paragraph(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(editor::init);
+fn a_paragraph_grows_with_each_character_typed(cx: &mut TestAppContext) {
+    let content = vec![BlockContent::paragraph(""), BlockContent::paragraph("below")];
+    let page = open_sized(cx, content, 420., 700.);
+    page.caret_to(cx, 0, 0);
+    let first = page.block(cx, 0).size.height;
+    for character in "  typed words that wrap 日本語もここで折り返しますから長く".chars() {
+        page.write(cx, &character.to_string());
+        let (caret, bounds, next) = (page.caret(cx), page.block(cx, 0), page.block(cx, 1));
+        assert!(caret.bottom() <= bounds.bottom() + px(0.5));
+        assert!(next.top() >= bounds.bottom());
+    }
+    assert!(page.block(cx, 0).size.height > first);
+}
 
-    let content = vec![
-        BlockContent::paragraph("one"),
-        BlockContent::paragraph(""),
-        BlockContent::paragraph("two"),
-    ];
-    let mut view = None;
-    let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
-        let editor = cx.new(|cx| RifflyEditor::with_content(content.clone(), window, cx));
-        view = Some(editor.clone());
-        Root::new(editor, window, cx)
-    });
-    let harness = Harness {
-        editor: view.unwrap(),
-        window: handle.into(),
+#[gpui_kit::test]
+fn drawing_again_moves_nothing(cx: &mut TestAppContext) {
+    let page = open_sized(cx, mixed(), 600., 2400.);
+    let places = |page: &Harness, cx: &mut TestAppContext| {
+        page.ui(cx, |_, _, _| {});
+        page.read(cx, |e| (0..e.block_count()).map(|ix| e.block_bounds(ix)).collect::<Vec<_>>())
     };
-    harness.ui(cx, |_, _| {});
-    let empty = harness.editor.read_with(cx, |e, _| e.block_id_at(1).unwrap());
-
-    harness.ui(cx, |window, cx| window.click(("block", empty.0 as usize), cx));
-    assert_eq!(harness.editor.read_with(cx, |e, _| e.active_index()), Some(1));
-}
-
-/// "Hello world" / "middle" / "Goodbye moon", selected from "world" to
-/// "Goodbye": the ends are in the middle of their lines.
-fn setup_with_a_selection_across_lines(cx: &mut TestAppContext) -> Harness {
-    let harness = setup(cx);
-    harness.type_text("Hello world", cx);
-    harness.press("enter", cx);
-    harness.type_text("middle", cx);
-    harness.press("enter", cx);
-    harness.type_text("Goodbye moon", cx);
-    harness.press("secondary-a", cx);
-    harness.press("left", cx);
-    for _ in 0..6 {
-        harness.press("right", cx);
-    }
-    assert_eq!(harness.caret(cx), Some((0, 6)));
-    // "world", the two line ends, "middle", and "Goodbye".
-    for _ in 0..(5 + 1 + 6 + 1 + 7) {
-        harness.press("shift-right", cx);
-    }
-    harness
+    let before = places(&page, cx);
+    page.select(cx, 1, 0..10);
+    assert_eq!(places(&page, cx), before);
 }
 
 #[gpui_kit::test]
-fn deleting_across_lines_joins_what_is_left(cx: &mut TestAppContext) {
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.press("backspace", cx);
-    assert_eq!(harness.texts(cx), vec!["Hello  moon"]);
-    assert_eq!(harness.caret(cx), Some((0, 6)));
-
-    harness.press("secondary-z", cx);
-    assert_eq!(harness.texts(cx), vec!["Hello world", "middle", "Goodbye moon"]);
+fn the_caret_stays_in_view(cx: &mut TestAppContext) {
+    let source = (0..200).map(|n| format!("line {n}\n\n")).collect::<String>();
+    let page = open(cx, &source);
+    assert_eq!(page.read(cx, |e| e.scrolled()), px(0.));
+    page.press(cx, "secondary-end");
+    let caret = page.caret(cx);
+    assert!(caret.top() >= px(0.) && caret.bottom() <= px(800.), "{caret:?}");
+    page.press(cx, "enter");
+    page.write(cx, "typed");
+    let caret = page.caret(cx);
+    assert!(caret.top() >= px(0.) && caret.bottom() <= px(800.), "{caret:?}");
+    page.press(cx, "secondary-home");
+    let caret = page.caret(cx);
+    assert!(caret.top() >= px(0.) && caret.bottom() <= px(800.), "{caret:?}");
 }
 
 #[gpui_kit::test]
-fn typing_across_lines_replaces_the_selected_text(cx: &mut TestAppContext) {
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.type_text("big", cx);
-    assert_eq!(harness.texts(cx), vec!["Hello big moon"]);
-    assert_eq!(harness.caret(cx), Some((0, 9)));
-}
-
-#[gpui_kit::test]
-fn enter_replaces_a_selection_with_one_line_break(cx: &mut TestAppContext) {
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.press("enter", cx);
-    assert_eq!(harness.texts(cx), vec!["Hello ", " moon"]);
-    assert_eq!(harness.caret(cx), Some((1, 0)));
-}
-
-#[gpui_kit::test]
-fn copying_across_lines_takes_only_the_selected_text(cx: &mut TestAppContext) {
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.press("secondary-c", cx);
-    let copied = cx
-        .update(|cx| cx.read_from_clipboard())
-        .and_then(|item| item.text())
-        .expect("nothing was copied");
-    assert_eq!(copied.trim_end(), "world\n\nmiddle\n\nGoodbye");
-    assert_eq!(harness.texts(cx).len(), 3);
-}
-
-#[gpui_kit::test]
-fn bold_across_lines_stops_at_the_ends_of_the_selection(cx: &mut TestAppContext) {
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.press("secondary-b", cx);
-    cx.update(|cx| {
-        let content = harness.editor.read(cx).content();
-        assert!(!content[0].marks.has(&MarkKind::Bold, &(0..6)));
-        assert!(content[0].marks.has(&MarkKind::Bold, &(6..11)));
-        assert!(content[1].marks.has(&MarkKind::Bold, &(0..6)));
-        assert!(content[2].marks.has(&MarkKind::Bold, &(0..7)));
-        assert!(!content[2].marks.has(&MarkKind::Bold, &(7..12)));
+fn the_wheel_scrolls_and_leaves_the_caret_where_it_is(cx: &mut TestAppContext) {
+    let source = (0..200).map(|n| format!("line {n}\n\n")).collect::<String>();
+    let page = open(cx, &source);
+    page.caret_to(cx, 0, 0);
+    page.ui(cx, |_, window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-500.)));
+        window.scroll("riffly-editor", down, cx);
     });
+    assert_eq!(page.read(cx, |e| e.scrolled()).abs(), px(500.));
+    assert_eq!(page.head(cx), (0, 0));
 }
 
 #[gpui_kit::test]
-fn an_arrow_collapses_a_selection_to_its_near_end(cx: &mut TestAppContext) {
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.press("left", cx);
-    assert!(!cx.update(|cx| harness.editor.read(cx).has_block_selection()));
-    assert_eq!(harness.caret(cx), Some((0, 6)));
+fn typing_in_a_document_of_thousands_of_paragraphs_lays_out_only_the_typed_one(
+    cx: &mut TestAppContext,
+) {
+    let content = (0..5000)
+        .map(|n| BlockContent::paragraph(format!("Paragraph {n} with a few words in it. ").repeat(4)))
+        .collect();
+    let page = open_sized(cx, content, 1100., 800.);
+    page.caret_to(cx, 2500, 0);
+    // The rest is laid out in spare time after opening; wait until it is.
+    let mut before = usize::MAX;
+    while before != page.read(cx, |e| e.layouts()) {
+        before = page.read(cx, |e| e.layouts());
+        page.ui(cx, |_, window, cx| window.render_frame(cx));
+    }
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        page.write(cx, "x");
+    }
+    let per_key = started.elapsed() / 50;
+    let laid_out = page.read(cx, |e| e.layouts()) - before;
+    println!("before: {before}, for 50 keys: {laid_out}, one key: {per_key:?}");
+    assert!(laid_out <= 100, "{laid_out} paragraphs laid out for 50 keys");
+    assert!(page.texts(cx)[2500].starts_with(&"x".repeat(50)));
+    // Several frames are drawn for each key here; a debug build on a busy
+    // machine is still far under this unless all paragraphs are laid out.
+    assert!(per_key < std::time::Duration::from_millis(250), "{per_key:?} for a key");
+}
 
-    let harness = setup_with_a_selection_across_lines(cx);
-    harness.press("right", cx);
-    assert_eq!(harness.caret(cx), Some((2, 7)));
+// Appearance.
+
+#[gpui_kit::test]
+fn zoom_steps_and_the_theme_keeps_the_size(cx: &mut TestAppContext) {
+    let page = open(cx, "text");
+    let look = |page: &Harness, cx: &mut TestAppContext| {
+        page.editor.read_with(cx, |_, cx| (cx.editor_theme().rems(1.), cx.editor_theme().is_dark()))
+    };
+    page.press(cx, "secondary-0");
+    let (normal, dark) = look(&page, cx);
+    assert_eq!(normal, px(16.));
+    page.press(cx, "secondary-= secondary-=");
+    assert_eq!(look(&page, cx).0, px(20.));
+    page.press(cx, "secondary-shift-l");
+    assert_eq!(look(&page, cx), (px(20.), !dark));
+    page.press(cx, "secondary--");
+    assert_eq!(look(&page, cx).0, px(18.));
+    for _ in 0..9 {
+        page.press(cx, "secondary--");
+    }
+    assert_eq!(look(&page, cx).0, px(13.));
 }
 
 #[gpui_kit::test]
-fn escape_never_selects_the_paragraph_under_the_caret(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("escape", cx);
-    assert!(!cx.update(|cx| harness.editor.read(cx).has_block_selection()));
-    harness.type_text("x", cx);
-    assert_eq!(harness.texts(cx), vec!["onex"]);
+fn every_color_theme_can_be_applied(cx: &mut TestAppContext) {
+    let page = open(cx, "# Head\n\n`code` and [link](https://example.com)");
+    for scheme in theme::COLOR_THEMES {
+        cx.update(|cx| theme::apply_color_theme(scheme.id, cx)).unwrap();
+        page.ui(cx, |_, _, _| {});
+    }
+    assert_eq!(page.texts(cx).len(), 2);
 }
 
-#[gpui_kit::test]
-fn a_typed_slash_is_only_a_slash(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("/", cx);
-    assert!(!cx.update(|cx| harness.editor.read(cx).slash_menu_is_open()));
-    harness.type_text("head", cx);
-    harness.press("enter", cx);
-    assert_eq!(harness.texts(cx), vec!["/head", ""]);
-}
+// What the shell uses.
 
 #[gpui_kit::test]
-fn a_right_click_opens_the_menu_and_keeps_the_selection(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-    harness.press("secondary-a", cx);
-
-    // On the selected text, not on the blank space right of it.
-    cx.update_window(harness.window, |_, window, cx| {
-        window.render_frame(cx);
-        let id = harness.editor.read(cx).block_id_at(0).unwrap();
-        let bounds = harness.editor.read(cx).block_bounds(id).expect("laid out");
-        let position = gpui_kit::point(bounds.left() + px(4.), bounds.center().y);
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
-                button: gpui_kit::MouseButton::Right,
-                position,
-                modifiers: Default::default(),
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update(|cx| {
-        let editor = harness.editor.read(cx);
-        assert!(editor.context_menu_is_open());
-        assert_eq!(editor.selected_blocks().len(), 2);
-    });
-
-    // The first entry is Cut, reached and run from the keyboard.
-    harness.press("down", cx);
-    harness.press("enter", cx);
-    cx.run_until_parked();
-    assert!(!cx.update(|cx| harness.editor.read(cx).context_menu_is_open()));
-    assert_eq!(harness.texts(cx), vec![""]);
-}
-
-#[gpui_kit::test]
-fn a_right_click_elsewhere_moves_the_caret_there(cx: &mut TestAppContext) {
-    let harness = setup(cx);
-    harness.type_text("one", cx);
-    harness.press("enter", cx);
-    harness.type_text("two", cx);
-
-    harness.ui(cx, |window, cx| window.right_click(("block", 1usize), cx));
-    cx.run_until_parked();
-    assert!(cx.update(|cx| harness.editor.read(cx).context_menu_is_open()));
-
-    // Escape dismisses it, and typing goes on where the click was.
-    harness.press("escape", cx);
-    cx.run_until_parked();
-    assert!(!cx.update(|cx| harness.editor.read(cx).context_menu_is_open()));
-    harness.type_text("x", cx);
-    assert_eq!(harness.texts(cx), vec!["onex", "two"]);
+fn the_outline_follows_the_headings(cx: &mut TestAppContext) {
+    let source = format!("# One\n\n{}\n\n## Two\n\nend", "text\n\n".repeat(80));
+    let page = open(cx, &source);
+    assert_eq!(page.read(cx, |e| e.outline().len()), 2);
+    let last = page.read(cx, |e| e.block_count()) - 2;
+    let id = page.read(cx, |e| e.block_id_at(last)).unwrap();
+    page.edit(cx, |editor, window, cx| editor.reveal_block(id, window, cx));
+    let bounds = page.block(cx, last);
+    assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(800.), "{bounds:?}");
 }

@@ -1,71 +1,18 @@
-//! Inline marks — the rich-text layer inside a single block.
-//!
-//! A block owns plain text (the `EditorState`'s rope) plus a [`MarkList`]: a
-//! set of byte ranges carrying formatting. This mirrors ProseMirror/Tiptap
-//! marks, which is what the editor is built from, and is rendered
-//! by turning the list into non-overlapping `TextDecoration` runs.
+//! Inline formatting: marks over byte ranges of one block's text, and the
+//! arithmetic that keeps them on their text while it is edited.
 
-use std::mem::Discriminant;
 use std::ops::Range;
 
 use gpui_kit::SharedString;
 
-/// A formatting mark, mirroring Tiptap's mark set.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MarkKind {
-    Bold,
-    Italic,
-    Underline,
-    Strike,
-    Code,
-    Link(SharedString),
-    /// Background highlight, `None` = the default yellow.
-    Highlight(Option<HighlightColor>),
-    TextColor(TextColor),
-    Superscript,
-    Subscript,
-    /// A person referenced with `@`; the payload is their id.
-    Mention(SharedString),
-    /// Text a comment thread hangs off; the payload names the thread.
-    Comment(super::comments::ThreadId),
-}
+/// A comment thread's identity, carried by the mark that anchors it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ThreadId(pub u64);
 
-impl MarkKind {
-    /// Identity ignoring the payload, so `Link("a")` and `Link("b")` are the
-    /// same *kind* of mark for toggling and coverage tests.
-    pub fn id(&self) -> Discriminant<Self> {
-        std::mem::discriminant(self)
-    }
-
-    /// Name used in the Tiptap-compatible JSON document format.
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Self::Bold => "bold",
-            Self::Italic => "italic",
-            Self::Underline => "underline",
-            Self::Strike => "strike",
-            Self::Code => "code",
-            Self::Link(_) => "link",
-            Self::Highlight(_) => "highlight",
-            Self::TextColor(_) => "textStyle",
-            Self::Superscript => "superscript",
-            Self::Subscript => "subscript",
-            Self::Mention(_) => "mention",
-            Self::Comment(_) => "comment",
-        }
-    }
-
-    /// Marks that should not survive a newline / be carried into a new block.
-    pub fn is_inclusive(&self) -> bool {
-        !matches!(
-            self,
-            Self::Link(_) | Self::Code | Self::Mention(_) | Self::Comment(_)
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HighlightColor {
+    /// Also the colour of a highlight that names none.
+    #[default]
     Yellow,
     Green,
     Blue,
@@ -86,7 +33,7 @@ impl HighlightColor {
         Self::Gray,
     ];
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Yellow => "Yellow",
             Self::Green => "Green",
@@ -99,7 +46,7 @@ impl HighlightColor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextColor {
     Default,
     Gray,
@@ -127,7 +74,7 @@ impl TextColor {
         Self::Red,
     ];
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Default => "Default",
             Self::Gray => "Gray",
@@ -143,8 +90,47 @@ impl TextColor {
     }
 }
 
-/// A mark applied to a UTF-8 byte range of a block's text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkKind {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Code,
+    Link(SharedString),
+    /// `None` is the default yellow.
+    Highlight(Option<HighlightColor>),
+    TextColor(TextColor),
+    Superscript,
+    Subscript,
+    Mention(SharedString),
+    Comment(ThreadId),
+}
+
+impl MarkKind {
+    /// Whether text typed at the mark's end is in it too.
+    pub fn continues(&self) -> bool {
+        !matches!(self, Self::Code | Self::Link(_) | Self::Mention(_) | Self::Comment(_))
+    }
+
+    /// Whether the two cannot be on one character: a second colour or
+    /// address replaces the first, and text is raised or lowered, not both.
+    /// Comments may overlap, being about the text rather than how it looks.
+    pub fn excludes(&self, other: &Self) -> bool {
+        use MarkKind::*;
+        matches!(
+            (self, other),
+            (Link(_), Link(_))
+                | (Highlight(_), Highlight(_))
+                | (TextColor(_), TextColor(_))
+                | (Mention(_), Mention(_))
+                | (Superscript, Subscript)
+                | (Subscript, Superscript)
+        ) || self == other
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub kind: MarkKind,
     pub range: Range<usize>,
@@ -156,443 +142,361 @@ impl Mark {
     }
 }
 
-/// An applied text edit, used to move marks with the text they annotate.
-#[derive(Clone, Debug)]
-pub struct Edit {
-    /// Replaced byte range in the pre-edit text.
-    pub range: Range<usize>,
-    /// Byte length of the inserted text.
-    pub new_len: usize,
-}
-
-impl Edit {
-    pub fn new(range: Range<usize>, new_len: usize) -> Self {
-        Self { range, new_len }
-    }
-
-    /// Map a pre-edit offset onto the post-edit text.
-    ///
-    /// Inserted text never joins a mark by itself: a mark's start moves right
-    /// past it and its end stays put. Which marks the new text actually takes
-    /// is decided separately, from the marks active at the caret, so an input
-    /// rule can say "plain from here" without fighting the remapping.
-    fn map(&self, offset: usize, bias_right: bool) -> usize {
-        if offset < self.range.start {
-            return offset;
-        }
-        if offset > self.range.end {
-            return offset - (self.range.end - self.range.start) + self.new_len;
-        }
-        if bias_right {
-            self.range.start + self.new_len
-        } else {
-            self.range.start
-        }
-    }
-}
-
-/// The marks of one block, kept sorted and normalized (no overlapping or
-/// touching ranges of the same mark kind).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One block's marks, ordered by where they start. Ranges of one kind never
+/// touch: they would be one range.
+///
+/// Every edit is made of one step, [`MarkList::copy`]: the marks on a stretch
+/// of one text are painted onto a place in another. Typing over a range, say,
+/// is copying what was before it and what was after it into an empty list.
+/// Painting joins what meets, so no edit has to tidy up after itself.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MarkList {
     marks: Vec<Mark>,
 }
 
 impl MarkList {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn from_marks(marks: Vec<Mark>) -> Self {
-        let mut this = Self { marks };
-        this.normalize();
-        this
+        let mut list = Self::default();
+        for mark in marks {
+            list.paint(mark.kind, mark.range);
+        }
+        list
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.marks.is_empty()
+    /// Puts a range in, taking up those of its kind that it meets.
+    fn paint(&mut self, kind: MarkKind, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let meets = |mark: &Mark| {
+            mark.kind == kind && mark.range.start <= range.end && range.start <= mark.range.end
+        };
+        let joined = self.marks.iter().filter(|mark| meets(mark)).fold(range.clone(), |all, mark| {
+            all.start.min(mark.range.start)..all.end.max(mark.range.end)
+        });
+        // One that only grows keeps its place among those starting with it.
+        let grown = self.marks.iter().position(|mark| meets(mark) && mark.range.start == joined.start);
+        let ix = grown.unwrap_or_else(|| {
+            self.marks.partition_point(|mark| mark.range.start <= joined.start)
+        });
+        self.marks.insert(ix, Mark::new(kind.clone(), joined));
+        let mut at = 0;
+        self.marks.retain(|mark| {
+            at += 1;
+            at - 1 == ix || !meets(mark)
+        });
+    }
+
+    /// Paints the marks `from` has on a part of its text, those `keep`
+    /// accepts, onto this list with the part's start at `to`.
+    fn copy(&mut self, from: &Self, part: Range<usize>, to: usize, keep: impl Fn(&MarkKind) -> bool) {
+        for mark in from.marks.iter().filter(|mark| keep(&mark.kind)) {
+            let start = mark.range.start.clamp(part.start, part.end.max(part.start));
+            let end = mark.range.end.clamp(start, part.end.max(start));
+            self.paint(mark.kind.clone(), start - part.start + to..end - part.start + to);
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Mark> {
         self.marks.iter()
     }
 
-    pub fn clear(&mut self) {
-        self.marks.clear();
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty()
     }
 
-    /// Every mark that covers the whole of `range` (empty range = the marks
-    /// that would apply to text typed at that caret position).
-    pub fn active(&self, range: &Range<usize>) -> Vec<MarkKind> {
-        let mut out = Vec::new();
-        for mark in &self.marks {
-            let covers = if range.is_empty() {
-                // A caret sits "inside" a mark when it is strictly within it or
-                // at its trailing edge, which is how typing continues a mark.
-                mark.range.start < range.start && range.start <= mark.range.end
-            } else {
-                mark.range.start <= range.start && mark.range.end >= range.end
-            };
-            if covers && !out.contains(&mark.kind) {
-                out.push(mark.kind.clone());
-            }
-        }
-        out
-    }
-
-    /// Whether `kind` (payload ignored) covers all of `range`.
+    /// Whether all of a range has the mark; no characters have none.
     pub fn has(&self, kind: &MarkKind, range: &Range<usize>) -> bool {
-        if range.is_empty() {
-            return self.active(range).iter().any(|k| k.id() == kind.id());
-        }
-        let mut covered = range.start;
-        loop {
-            let Some(mark) = self
-                .marks
-                .iter()
-                .filter(|m| m.kind.id() == kind.id())
-                .find(|m| m.range.start <= covered && m.range.end > covered)
-            else {
-                return false;
-            };
-            covered = mark.range.end;
-            if covered >= range.end {
-                return true;
-            }
-        }
+        range.start < range.end
+            && self.marks.iter().any(|mark| {
+                mark.kind == *kind && mark.range.start <= range.start && mark.range.end >= range.end
+            })
     }
 
-    /// Value of the payload-carrying mark at `offset`, e.g. a link href.
-    pub fn mark_at(&self, kind: &MarkKind, offset: usize) -> Option<&Mark> {
-        self.marks
-            .iter()
-            .find(|m| m.kind.id() == kind.id() && m.range.start <= offset && m.range.end >= offset)
+    /// The first mark on the character at an offset, or ending there, that
+    /// the test accepts. This is what "the link under the caret" means.
+    pub fn mark_at(&self, offset: usize, accept: impl Fn(&MarkKind) -> bool) -> Option<&Mark> {
+        let on = |mark: &&Mark| mark.range.contains(&offset) && accept(&mark.kind);
+        let before = |mark: &&Mark| mark.range.end == offset && accept(&mark.kind);
+        self.marks.iter().find(on).or_else(|| self.marks.iter().find(before))
     }
 
+    /// The text cut wherever a mark begins or ends, each stretch with every
+    /// mark on it. Covers `0..len` without gaps, which is what shaping needs.
+    pub fn runs(&self, len: usize) -> Vec<(Range<usize>, Vec<&MarkKind>)> {
+        let mut cuts: Vec<usize> = vec![0, len];
+        for mark in &self.marks {
+            cuts.push(mark.range.start.min(len));
+            cuts.push(mark.range.end.min(len));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.windows(2)
+            .map(|cut| {
+                let kinds = self
+                    .marks
+                    .iter()
+                    .filter(|mark| mark.range.start <= cut[0] && mark.range.end >= cut[1])
+                    .map(|mark| &mark.kind)
+                    .collect();
+                (cut[0]..cut[1], kinds)
+            })
+            .collect()
+    }
+
+    /// Puts a mark on a range, in place of any it excludes.
     pub fn add(&mut self, kind: MarkKind, range: Range<usize>) {
-        if range.is_empty() {
-            return;
-        }
-        // A new payload replaces any old one on the same span.
-        self.remove(&kind, &range);
-        self.marks.push(Mark::new(kind, range));
-        self.normalize();
+        self.remove_where(&range, |other| other.excludes(&kind) && *other != kind);
+        self.paint(kind, range);
     }
 
     pub fn remove(&mut self, kind: &MarkKind, range: &Range<usize>) {
+        self.remove_where(range, |other| other == kind);
+    }
+
+    /// Takes the marks a test picks off a range; what sticks out stays.
+    pub fn remove_where(&mut self, range: &Range<usize>, pick: impl Fn(&MarkKind) -> bool) {
         if range.is_empty() {
             return;
         }
-        let mut out = Vec::with_capacity(self.marks.len());
-        for mark in self.marks.drain(..) {
-            if mark.kind.id() != kind.id()
-                || mark.range.end <= range.start
-                || mark.range.start >= range.end
-            {
-                out.push(mark);
-                continue;
-            }
-            if mark.range.start < range.start {
-                out.push(Mark::new(mark.kind.clone(), mark.range.start..range.start));
-            }
-            if mark.range.end > range.end {
-                out.push(Mark::new(mark.kind.clone(), range.end..mark.range.end));
-            }
-        }
-        self.marks = out;
-        self.normalize();
+        let old = std::mem::take(self);
+        self.copy(&old, 0..range.start, 0, |_| true);
+        self.copy(&old, range.clone(), range.start, |kind| !pick(kind));
+        self.copy(&old, range.end..usize::MAX, range.end, |_| true);
     }
 
-    /// Tiptap's `toggleMark`: clear when the range is fully covered, else set.
-    pub fn toggle(&mut self, kind: MarkKind, range: Range<usize>) -> bool {
-        if self.has(&kind, &range) {
-            self.remove(&kind, &range);
-            false
-        } else {
-            self.add(kind, range);
-            true
-        }
-    }
-
-    /// Move marks across a text edit.
-    pub fn remap(&mut self, edit: &Edit) {
-        for mark in &mut self.marks {
-            let start = edit.map(mark.range.start, true);
-            let end = edit.map(mark.range.end, false);
-            mark.range = start..end.max(start);
-        }
-        self.marks.retain(|m| !m.range.is_empty());
-        self.normalize();
-    }
-
-    /// Marks of the text after `at`, rebased to 0 — the tail half of a split.
-    pub fn split_off(&mut self, at: usize) -> MarkList {
-        let mut tail = Vec::new();
-        let mut head = Vec::new();
-        for mark in self.marks.drain(..) {
-            if mark.range.start >= at {
-                tail.push(Mark::new(
-                    mark.kind,
-                    mark.range.start - at..mark.range.end - at,
-                ));
-            } else if mark.range.end <= at {
-                head.push(mark);
-            } else {
-                head.push(Mark::new(mark.kind.clone(), mark.range.start..at));
-                tail.push(Mark::new(mark.kind, 0..mark.range.end - at));
+    /// Follows a replacement of `range` by `len` new bytes. The new text is
+    /// in a mark that reached around it on both sides and in no other.
+    pub fn splice(&mut self, range: Range<usize>, len: usize) {
+        let old = std::mem::take(self);
+        let end = range.start + len;
+        self.copy(&old, 0..range.start, 0, |_| true);
+        self.copy(&old, range.end..usize::MAX, end, |_| true);
+        for mark in &old.marks {
+            if mark.range.start < range.start && range.end < mark.range.end {
+                self.paint(mark.kind.clone(), range.start..end);
             }
         }
-        self.marks = head;
-        self.normalize();
-        MarkList::from_marks(tail)
     }
 
-    /// Append `other`'s marks, shifted by `offset` — the merge of two blocks.
-    pub fn extend_from(&mut self, other: &MarkList, offset: usize) {
-        for mark in &other.marks {
-            self.marks.push(Mark::new(
-                mark.kind.clone(),
-                mark.range.start + offset..mark.range.end + offset,
-            ));
-        }
-        self.normalize();
+    /// The marks on a part of the text, counted from the part's start.
+    pub fn slice(&self, range: Range<usize>) -> Self {
+        let mut part = Self::default();
+        part.copy(self, range, 0, |_| true);
+        part
     }
 
-    /// Marks covering `range`, rebased to 0 — used when copying a slice out.
-    pub fn slice(&self, range: &Range<usize>) -> MarkList {
-        let marks = self
-            .marks
+    /// Adds the marks of text that was put at `offset`.
+    pub fn append(&mut self, other: &Self, offset: usize) {
+        self.copy(other, 0..usize::MAX, offset, |_| true);
+    }
+
+    /// The marks newly typed text takes at an offset: those around it, and
+    /// those ending there that continue.
+    pub fn typed_at(&self, offset: usize) -> Vec<MarkKind> {
+        self.marks
             .iter()
-            .filter_map(|mark| {
-                let start = mark.range.start.max(range.start);
-                let end = mark.range.end.min(range.end);
-                (start < end)
-                    .then(|| Mark::new(mark.kind.clone(), start - range.start..end - range.start))
+            .filter(|mark| {
+                mark.range.start < offset
+                    && (mark.range.end > offset
+                        || (mark.range.end == offset && mark.kind.continues()))
             })
-            .collect();
-        MarkList::from_marks(marks)
-    }
-
-    /// Clamp every mark into `len`, dropping the empties.
-    pub fn clamp(&mut self, len: usize) {
-        for mark in &mut self.marks {
-            mark.range.start = mark.range.start.min(len);
-            mark.range.end = mark.range.end.min(len);
-        }
-        self.marks.retain(|m| !m.range.is_empty());
-        self.normalize();
-    }
-
-    /// Ordered, non-overlapping runs with the full mark set of each run.
-    pub fn runs(&self) -> Vec<(Range<usize>, Vec<MarkKind>)> {
-        if self.marks.is_empty() {
-            return Vec::new();
-        }
-        let mut edges: Vec<usize> = Vec::with_capacity(self.marks.len() * 2);
-        for mark in &self.marks {
-            edges.push(mark.range.start);
-            edges.push(mark.range.end);
-        }
-        edges.sort_unstable();
-        edges.dedup();
-
-        let mut runs = Vec::new();
-        for pair in edges.windows(2) {
-            let (start, end) = (pair[0], pair[1]);
-            let kinds: Vec<MarkKind> = self
-                .marks
-                .iter()
-                .filter(|m| m.range.start <= start && m.range.end >= end)
-                .map(|m| m.kind.clone())
-                .collect();
-            if !kinds.is_empty() {
-                runs.push((start..end, kinds));
-            }
-        }
-        runs
-    }
-
-    fn normalize(&mut self) {
-        self.marks.retain(|m| !m.range.is_empty());
-        self.marks.sort_by(|a, b| {
-            a.range
-                .start
-                .cmp(&b.range.start)
-                .then(a.range.end.cmp(&b.range.end))
-        });
-
-        let mut merged: Vec<Mark> = Vec::with_capacity(self.marks.len());
-        for mark in self.marks.drain(..) {
-            let joinable = merged
-                .iter_mut()
-                .find(|m| m.kind == mark.kind && m.range.end >= mark.range.start);
-            match joinable {
-                Some(prev) => prev.range.end = prev.range.end.max(mark.range.end),
-                None => merged.push(mark),
-            }
-        }
-        self.marks = merged;
+            .map(|mark| mark.kind.clone())
+            .collect()
     }
 }
 
-/// Diff two revisions of a block's text into a single replace edit.
-///
-/// The input states only report "something changed", so the edit is recovered
-/// from the common prefix/suffix, which is exact for the single-caret typing,
-/// paste and delete operations an input can perform.
-pub fn diff_edit(old: &str, new: &str) -> Option<Edit> {
-    if old == new {
-        return None;
-    }
-    let max_prefix = old.len().min(new.len());
-    let mut prefix = 0;
-    while prefix < max_prefix && old.as_bytes()[prefix] == new.as_bytes()[prefix] {
-        prefix += 1;
-    }
-    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
-        prefix -= 1;
-    }
-
-    let mut suffix = 0;
-    let max_suffix = max_prefix - prefix;
-    while suffix < max_suffix
-        && old.as_bytes()[old.len() - 1 - suffix] == new.as_bytes()[new.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    while suffix > 0
-        && (!old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix))
-    {
-        suffix -= 1;
-    }
-
-    Some(Edit::new(
-        prefix..old.len() - suffix,
-        new.len() - suffix - prefix,
-    ))
-}
-
+// A list holding one range is what these tests compare, not a slip for the
+// numbers in it.
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
 
-    fn bold(range: Range<usize>) -> Mark {
-        Mark::new(MarkKind::Bold, range)
+    fn bold(ranges: &[Range<usize>]) -> MarkList {
+        MarkList::from_marks(
+            ranges.iter().map(|range| Mark::new(MarkKind::Bold, range.clone())).collect(),
+        )
     }
 
     #[test]
-    fn toggle_sets_then_clears() {
-        let mut marks = MarkList::new();
-        assert!(marks.toggle(MarkKind::Bold, 0..5));
-        assert!(marks.has(&MarkKind::Bold, &(0..5)));
-        assert!(!marks.toggle(MarkKind::Bold, 0..5));
-        assert!(marks.is_empty());
+    fn touching_ranges_of_one_mark_are_one_range() {
+        assert_eq!(bold(&[0..2, 2..4, 6..8]), bold(&[0..4, 6..8]));
+        let mut marks = bold(&[0..2]);
+        marks.add(MarkKind::Bold, 1..5);
+        assert_eq!(marks, bold(&[0..5]));
     }
 
     #[test]
-    fn partial_coverage_sets_the_whole_range() {
-        let mut marks = MarkList::from_marks(vec![bold(0..3)]);
-        assert!(!marks.has(&MarkKind::Bold, &(0..6)));
-        marks.toggle(MarkKind::Bold, 0..6);
-        assert_eq!(marks.iter().count(), 1);
-        assert!(marks.has(&MarkKind::Bold, &(0..6)));
-    }
-
-    #[test]
-    fn removing_the_middle_splits_a_mark() {
-        let mut marks = MarkList::from_marks(vec![bold(0..10)]);
+    fn removing_the_middle_leaves_both_ends() {
+        let mut marks = bold(&[0..9]);
         marks.remove(&MarkKind::Bold, &(3..6));
-        let ranges: Vec<_> = marks.iter().map(|m| m.range.clone()).collect();
-        assert_eq!(ranges, vec![0..3, 6..10]);
+        assert_eq!(marks, bold(&[0..3, 6..9]));
     }
 
     #[test]
-    fn adjacent_marks_of_one_kind_merge() {
-        let marks = MarkList::from_marks(vec![bold(0..3), bold(3..6)]);
+    fn a_splice_keeps_marks_on_their_text() {
+        // Before, inside, at the end, across the start, over all of it.
+        let cases = [
+            (0..0, 2, vec![4..8]),
+            (3..3, 2, vec![2..8]),
+            (6..6, 2, vec![2..6]),
+            (1..3, 1, vec![2..5]),
+            (0..8, 3, vec![]),
+            (4..8, 0, vec![2..4]),
+            (2..2, 1, vec![3..7]),
+        ];
+        for (range, len, expected) in cases {
+            let mut marks = bold(&[2..6]);
+            marks.splice(range.clone(), len);
+            assert_eq!(marks, bold(&expected), "{range:?} by {len}");
+        }
+    }
+
+    #[test]
+    fn a_second_colour_replaces_the_first_where_they_meet() {
+        let red = MarkKind::TextColor(TextColor::Red);
+        let blue = MarkKind::TextColor(TextColor::Blue);
+        let mut marks = MarkList::from_marks(vec![Mark::new(red.clone(), 0..6)]);
+        marks.add(blue.clone(), 2..4);
+        assert!(marks.has(&red, &(0..2)) && marks.has(&red, &(4..6)) && marks.has(&blue, &(2..4)));
+        assert!(!marks.has(&red, &(1..3)));
+
+        let mut marks = MarkList::from_marks(vec![Mark::new(MarkKind::Superscript, 0..4)]);
+        marks.add(MarkKind::Subscript, 0..4);
         assert_eq!(marks.iter().count(), 1);
-        assert!(marks.has(&MarkKind::Bold, &(0..6)));
     }
 
     #[test]
-    fn insertion_before_shifts_marks() {
-        let mut marks = MarkList::from_marks(vec![bold(5..10)]);
-        marks.remap(&Edit::new(0..0, 3));
-        assert_eq!(marks.iter().next().unwrap().range, 8..13);
+    fn runs_cover_the_text_without_gaps() {
+        let marks = MarkList::from_marks(vec![
+            Mark::new(MarkKind::Bold, 1..4),
+            Mark::new(MarkKind::Italic, 3..6),
+        ]);
+        let runs: Vec<(Range<usize>, usize)> =
+            marks.runs(8).into_iter().map(|(range, kinds)| (range, kinds.len())).collect();
+        assert_eq!(runs, [(0..1, 0), (1..3, 1), (3..4, 2), (4..6, 1), (6..8, 0)]);
     }
 
     #[test]
-    fn remapping_alone_does_not_extend_a_mark() {
-        let mut marks = MarkList::from_marks(vec![bold(0..5)]);
-        marks.remap(&Edit::new(5..5, 1));
-        assert_eq!(marks.iter().next().unwrap().range, 0..5);
+    fn a_link_does_not_continue_but_bold_does() {
+        let marks = MarkList::from_marks(vec![
+            Mark::new(MarkKind::Bold, 0..4),
+            Mark::new(MarkKind::Link("x".into()), 0..4),
+        ]);
+        assert_eq!(marks.typed_at(4), [MarkKind::Bold]);
+        assert_eq!(marks.typed_at(2).len(), 2);
+        assert!(marks.typed_at(0).is_empty());
+    }
+
+    /// The same marks kept the simple way: every byte with its own kinds.
+    #[derive(Clone)]
+    struct Bytes(Vec<Vec<MarkKind>>);
+
+    impl Bytes {
+        fn add(&mut self, kind: &MarkKind, range: Range<usize>) {
+            for byte in &mut self.0[range] {
+                byte.retain(|other| !other.excludes(kind));
+                byte.push(kind.clone());
+            }
+        }
+
+        fn splice(&mut self, range: Range<usize>, len: usize) {
+            // In a mark only if the bytes on both sides are, and all between.
+            let around: Vec<MarkKind> = if range.start == 0 || range.end == self.0.len() {
+                Vec::new()
+            } else {
+                let mut kinds = self.0[range.start - 1].clone();
+                kinds.retain(|kind| self.0[range.start..=range.end].iter().all(|b| b.contains(kind)));
+                kinds
+            };
+            self.0.splice(range, vec![around; len]);
+        }
+    }
+
+    fn check(marks: &MarkList, bytes: &Bytes, step: &str) {
+        for (at, kinds) in bytes.0.iter().enumerate() {
+            let on: Vec<&MarkKind> =
+                marks.iter().filter(|m| m.range.contains(&at)).map(|m| &m.kind).collect();
+            assert!(
+                on.len() == kinds.len() && kinds.iter().all(|kind| on.contains(&kind)),
+                "byte {at} after {step}: {on:?} instead of {kinds:?}"
+            );
+        }
+        let list: Vec<&Mark> = marks.iter().collect();
+        assert!(list.is_sorted_by_key(|mark| mark.range.start), "order after {step}: {list:?}");
+        for (ix, mark) in list.iter().enumerate() {
+            assert!(!mark.range.is_empty() && mark.range.end <= bytes.0.len(), "{step}: {mark:?}");
+            for other in &list[ix + 1..] {
+                assert!(
+                    other.kind != mark.kind || other.range.start > mark.range.end,
+                    "{mark:?} meets {other:?} after {step}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn typing_before_a_mark_does_not_extend_it() {
-        let mut marks = MarkList::from_marks(vec![bold(5..10)]);
-        marks.remap(&Edit::new(5..5, 2));
-        assert_eq!(marks.iter().next().unwrap().range, 7..12);
-    }
-
-    #[test]
-    fn deleting_across_a_mark_trims_it() {
-        let mut marks = MarkList::from_marks(vec![bold(4..10)]);
-        marks.remap(&Edit::new(2..6, 0));
-        assert_eq!(marks.iter().next().unwrap().range, 2..6);
-    }
-
-    #[test]
-    fn splitting_divides_marks() {
-        let mut marks = MarkList::from_marks(vec![bold(2..8)]);
-        let tail = marks.split_off(5);
-        assert_eq!(marks.iter().next().unwrap().range, 2..5);
-        assert_eq!(tail.iter().next().unwrap().range, 0..3);
-    }
-
-    #[test]
-    fn merging_shifts_the_appended_marks() {
-        let mut head = MarkList::from_marks(vec![bold(0..2)]);
-        let tail = MarkList::from_marks(vec![Mark::new(MarkKind::Italic, 0..3)]);
-        head.extend_from(&tail, 5);
-        let marks: Vec<_> = head.iter().cloned().collect();
-        assert_eq!(marks[1], Mark::new(MarkKind::Italic, 5..8));
-    }
-
-    #[test]
-    fn runs_merge_overlapping_kinds() {
-        let marks = MarkList::from_marks(vec![bold(0..6), Mark::new(MarkKind::Italic, 3..9)]);
-        let runs = marks.runs();
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs[0].0, 0..3);
-        assert_eq!(runs[1].1.len(), 2);
-        assert_eq!(runs[2].0, 6..9);
-    }
-
-    #[test]
-    fn active_marks_continue_at_a_caret_inside_them() {
-        let marks = MarkList::from_marks(vec![bold(0..5)]);
-        assert_eq!(marks.active(&(5..5)), vec![MarkKind::Bold]);
-        assert!(marks.active(&(0..0)).is_empty());
-    }
-
-    #[test]
-    fn diff_finds_an_insertion() {
-        let edit = diff_edit("hello world", "hello brave world").unwrap();
-        assert_eq!(edit.range, 6..6);
-        assert_eq!(edit.new_len, 6);
-    }
-
-    #[test]
-    fn diff_finds_a_deletion() {
-        let edit = diff_edit("hello world", "hello").unwrap();
-        assert_eq!(edit.range, 5..11);
-        assert_eq!(edit.new_len, 0);
-    }
-
-    #[test]
-    fn diff_respects_char_boundaries() {
-        let edit = diff_edit("héllo", "héllo!").unwrap();
-        assert_eq!(edit.new_len, 1);
-        assert_eq!(edit.range, 6..6);
+    fn random_edits_agree_with_marks_kept_byte_by_byte() {
+        let kinds = [
+            MarkKind::Bold,
+            MarkKind::Code,
+            MarkKind::Link("a".into()),
+            MarkKind::Link("b".into()),
+            MarkKind::Highlight(None),
+            MarkKind::TextColor(TextColor::Red),
+            MarkKind::TextColor(TextColor::Blue),
+            MarkKind::Superscript,
+            MarkKind::Subscript,
+        ];
+        for seed in 1..=300u64 {
+            // Xorshift: the same numbers on every run, so a failure repeats.
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = move |limit: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) as usize % limit
+            };
+            let mut marks = MarkList::default();
+            let mut bytes = Bytes(vec![Vec::new(); 12]);
+            for _ in 0..60 {
+                let len = bytes.0.len();
+                let (a, b) = (below(len + 1), below(len + 1));
+                let range = a.min(b)..a.max(b);
+                let kind = kinds[below(kinds.len())].clone();
+                let op = below(8);
+                let step = format!("seed {seed}, op {op} on {range:?} with {kind:?}");
+                match op {
+                    0..=2 => {
+                        marks.add(kind.clone(), range.clone());
+                        bytes.add(&kind, range);
+                    }
+                    3 => {
+                        marks.remove(&kind, &range);
+                        bytes.0[range].iter_mut().for_each(|byte| byte.retain(|k| *k != kind));
+                    }
+                    4 => {
+                        marks.remove_where(&range, MarkKind::continues);
+                        bytes.0[range].iter_mut().for_each(|byte| byte.retain(|k| !k.continues()));
+                    }
+                    5 | 6 => {
+                        // Short replacements, or the text would soon be gone.
+                        let range = range.start..range.end.min(range.start + 3);
+                        let new = below(5);
+                        marks.splice(range.clone(), new);
+                        bytes.splice(range, new);
+                    }
+                    // Cut in two and joined the other way round.
+                    _ => {
+                        let mut turned = marks.slice(a..len);
+                        turned.append(&marks.slice(0..a), len - a);
+                        marks = turned;
+                        bytes.0.rotate_left(a);
+                    }
+                }
+                check(&marks, &bytes, &step);
+            }
+        }
     }
 }

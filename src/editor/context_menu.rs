@@ -1,177 +1,257 @@
-//! The menu under a right click: the clipboard, then what the text or table
-//! under the pointer can become.
+//! The right-click menu: what it offers, and how that becomes the component
+//! library's popup menu.
 //!
-//! It acts on the selection when the click lands inside it, and otherwise
-//! moves the caret to the click first, as a word processor does.
+//! What it offers is plain data, so it can be read and tested without a
+//! window. Everything in it is an action the page already answers to.
 
-use gpui_kit::component::input;
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::input::{Copy, Cut, Paste};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
-    Anchor, AnyElement, Context, DismissEvent, FocusHandle, Focusable as _, IntoElement as _,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Window, deferred,
+    Action, Bounds, Context, DismissEvent, Entity, FocusHandle, Focusable as _,
+    MouseDownEvent, ParentElement as _, Pixels, Styled as _, Window, div, point, px, size,
 };
 
-use super::actions;
+use super::RifflyEditor;
+use super::actions::{
+    AddComment, ApplyColor, ClearMarks, CommentAtCaret, DeleteColumn, DeleteRow, InsertColumnLeft,
+    InsertColumnRight, InsertRowAbove, InsertRowBelow, TurnInto,
+};
 use super::mark::{HighlightColor, TextColor};
 use super::theme::ActiveEditorTheme as _;
-use super::toolbar::OVERLAY_PRIORITY;
-use super::view::{Caret, RifflyEditor};
+use super::view::TYPES;
+
+/// What the click was on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Cell,
+    Text,
+    Selection,
+}
+
+enum Entry {
+    Command(&'static str, Box<dyn Action>),
+    /// A command that shows the colour it gives.
+    Color(ApplyColor),
+    Title(&'static str),
+    Line,
+    More(&'static str, Vec<Entry>),
+}
+
+impl Clone for Entry {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Command(label, action) => Self::Command(label, action.boxed_clone()),
+            Self::Color(color) => Self::Color(*color),
+            Self::Title(label) => Self::Title(label),
+            Self::Line => Self::Line,
+            Self::More(label, entries) => Self::More(label, entries.clone()),
+        }
+    }
+}
+
+fn command(label: &'static str, action: impl Action) -> Entry {
+    Entry::Command(label, Box::new(action))
+}
+
+fn entries(place: Place) -> Vec<Entry> {
+    let mut found =
+        vec![command("Cut", Cut), command("Copy", Copy), command("Paste", Paste), Entry::Line];
+    let comment = match place {
+        Place::Cell => {
+            found.push(Entry::More(
+                "Table",
+                vec![
+                    command("Insert row above", InsertRowAbove),
+                    command("Insert row below", InsertRowBelow),
+                    command("Insert column left", InsertColumnLeft),
+                    command("Insert column right", InsertColumnRight),
+                    Entry::Line,
+                    command("Delete row", DeleteRow),
+                    command("Delete column", DeleteColumn),
+                ],
+            ));
+            return found;
+        }
+        Place::Text => command("Comment", CommentAtCaret),
+        Place::Selection => command("Comment", AddComment),
+    };
+    let mut colors = vec![Entry::Title("Text color")];
+    colors.extend(TextColor::ALL.map(|color| Entry::Color(ApplyColor::Text(color))));
+    colors.push(Entry::Title("Highlight color"));
+    colors.extend(HighlightColor::ALL.map(|color| Entry::Color(ApplyColor::Highlight(color))));
+    let types = TYPES.map(|(label, _, ty, level)| command(label, TurnInto { ty, level }));
+    found.extend([
+        comment,
+        Entry::More("Color", colors),
+        Entry::More("Turn into", types.into()),
+        command("Reset formatting", ClearMarks),
+    ]);
+    found
+}
+
+/// Add the entries to a menu whose actions go to the page behind `page`.
+fn fill(
+    menu: PopupMenu,
+    entries: &[Entry],
+    page: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    entries.iter().fold(menu.action_context(page.clone()), |menu, entry| match entry {
+        Entry::Command(label, action) => menu.menu(*label, action.boxed_clone()),
+        Entry::Color(color) => menu.item(color_item(*color)),
+        Entry::Title(label) => menu.label(*label),
+        Entry::Line => menu.separator(),
+        Entry::More(label, inside) => {
+            let (inside, page) = (inside.clone(), page.clone());
+            menu.submenu(*label, window, cx, move |menu, window, cx| {
+                let menu = fill(menu, &inside, &page, window, cx);
+                // The colours are more than a small window is high.
+                menu.max_h(px(360.)).scrollable(true)
+            })
+        }
+    })
+}
+
+fn color_item(color: ApplyColor) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let theme = cx.editor_theme();
+        let (label, shade) = match color {
+            ApplyColor::Text(color) => (color.label(), theme.text_color(color)),
+            ApplyColor::Highlight(color) => (color.label(), theme.highlight(color)),
+        };
+        let swatch = div()
+            .size(theme.rems(0.875))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.border)
+            .bg(shade);
+        div().flex().items_center().gap(theme.rems(0.5)).child(swatch).child(label)
+    })
+    .action(Box::new(color))
+}
 
 impl RifflyEditor {
     pub fn context_menu_is_open(&self) -> bool {
         self.context_menu.is_some()
     }
 
-    pub(crate) fn on_page_right_mouse_down(
+    pub(super) fn on_page_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button != MouseButton::Right {
-            return;
-        }
+        window.prevent_default();
         self.aim_at(event.position, window, cx);
-        self.open_context_menu(event.position, window, cx);
-        cx.stop_propagation();
-    }
-
-    /// Put the caret where the pointer is, unless it is over the selection.
-    fn aim_at(&mut self, point: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(at) = self.position_at_point(point, cx) else {
-            return;
+        let place = if self.page.cell().is_some() {
+            Place::Cell
+        } else if self.page.has_selection() {
+            Place::Selection
+        } else {
+            Place::Text
         };
-        let Some(ix) = self.index_of(at.block) else {
-            return;
-        };
-        let cell = self.grids.get(&at.block).and_then(|grid| {
-            grid.positions().into_iter().find(|position| {
-                grid.cell(*position)
-                    .map(|cell| cell.state().read(cx).input_bounds())
-                    .is_some_and(|bounds| bounds.contains(&point))
-            })
+        let page = self.focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            fill(menu, &entries(place), &page, window, cx)
         });
-        if self.has_block_selection() {
-            let selected = self.selected_slices().into_iter().any(|(slice, range)| {
-                slice == ix
-                    && (!self.is_textual(ix, cx)
-                        || (range.start <= at.offset && at.offset <= range.end))
-            });
-            if selected {
-                return;
-            }
-        } else if let Some((id, range)) = self.selection(cx)
-            && id == at.block
-            && cell.is_none()
-            && !range.is_empty()
-            && range.start <= at.offset
-            && at.offset <= range.end
+        // It hangs from the line, not from the pointer, which is on the text.
+        let mut beside = Bounds::new(event.position, size(px(0.), px(0.)));
+        if let Some(line) = self
+            .position_at_point(event.position)
+            .and_then(|(at, upstream)| self.caret_bounds(at, upstream))
         {
-            return;
+            beside.origin = point(event.position.x, line.top());
+            beside.size.height = line.size.height;
         }
-        self.drop_span(cx);
-        match cell {
-            Some(cell) if self.focused_cell() == Some((at.block, cell)) => {}
-            Some(cell) => self.focus_cell(at.block, cell, window, cx),
-            None if self.is_textual(ix, cx) => {
-                self.focus_block(at.block, Caret::At(at.offset), window, cx)
-            }
-            None => self.select_block_as_node(at.block, window, cx),
-        }
+        self.open_popup(beside, menu, window, cx);
     }
 
-    fn open_context_menu(
+    /// Show a popup menu under a box of the page, and give it the keys.
+    pub(super) fn open_popup(
         &mut self,
-        position: Point<Pixels>,
+        beside: Bounds<Pixels>,
+        menu: Entity<PopupMenu>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focus = window.focused(cx).unwrap_or_else(|| self.focus_handle(cx));
-        let in_table = self.focused_cell().is_some();
-        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
-            let menu = menu
-                .action_context(focus.clone())
-                .menu("Cut", Box::new(input::Cut))
-                .menu("Copy", Box::new(input::Copy))
-                .menu("Paste", Box::new(input::Paste))
-                .separator();
-            if in_table {
-                return menu.submenu("Table", window, cx, move |menu, _, _| {
-                    menu.action_context(focus.clone())
-                        .menu("Insert row above", Box::new(actions::InsertRowAbove))
-                        .menu("Insert row below", Box::new(actions::InsertRowBelow))
-                        .menu("Insert column left", Box::new(actions::InsertColumnLeft))
-                        .menu("Insert column right", Box::new(actions::InsertColumnRight))
-                        .separator()
-                        .menu("Delete row", Box::new(actions::DeleteRow))
-                        .menu("Delete column", Box::new(actions::DeleteColumn))
-                });
+        window.focus(&menu.focus_handle(cx), cx);
+        cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
+            // A right click elsewhere may have opened the next one already.
+            if this.context_menu.as_ref().is_some_and(|(_, open)| *open == menu) {
+                this.context_menu = None;
+                cx.notify();
             }
-            let colors = focus.clone();
-            let types = focus.clone();
-            menu.menu("Comment", Box::new(actions::AddComment))
-                .submenu("Color", window, cx, move |menu, _, _| {
-                    color_menu(colors.clone(), menu)
-                })
-                .submenu("Turn into", window, cx, move |menu, _, _| {
-                    menu.action_context(types.clone())
-                        .menu("Text", Box::new(actions::SetParagraph))
-                        .menu("Heading 1", Box::new(actions::SetHeading1))
-                        .menu("Heading 2", Box::new(actions::SetHeading2))
-                        .menu("Heading 3", Box::new(actions::SetHeading3))
-                        .menu("Bulleted list", Box::new(actions::ToggleBulletList))
-                        .menu("Numbered list", Box::new(actions::ToggleOrderedList))
-                        .menu("To-do list", Box::new(actions::ToggleTaskList))
-                        .menu("Blockquote", Box::new(actions::ToggleBlockquote))
-                        .menu("Code block", Box::new(actions::ToggleCodeBlock))
-                })
-                .menu("Reset formatting", Box::new(actions::ClearMarks))
-        });
-        menu.focus_handle(cx).focus(window, cx);
-        cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
-            this.context_menu = None;
-            this.repaint_focused_selection(cx);
-            cx.notify();
         })
         .detach();
-        self.context_menu = Some((position, menu));
-        self.repaint_focused_selection(cx);
+        self.context_menu = Some((beside, menu));
         cx.notify();
-    }
-
-    /// The menu takes the focus, and an input without it paints no selection.
-    fn repaint_focused_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.focused {
-            self.apply_decorations(id, cx);
-        }
-    }
-
-    pub(crate) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (position, menu) = self.context_menu.as_ref()?;
-        Some(
-            deferred(
-                gpui_kit::base::Positioner::corner(Anchor::TopLeft, *position)
-                    .margin(cx.editor_theme().rems(0.5))
-                    .occlude()
-                    .child(menu.clone()),
-            )
-            .with_priority(OVERLAY_PRIORITY)
-            .into_any_element(),
-        )
     }
 }
 
-fn color_menu(focus: FocusHandle, menu: PopupMenu) -> PopupMenu {
-    let mut menu = menu.action_context(focus).label("Text color");
-    for color in TextColor::ALL {
-        menu = menu.menu(color.label(), Box::new(actions::ApplyColor::Text(color)));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::block::types;
+
+    fn labels(entries: &[Entry]) -> Vec<&'static str> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Command(label, _) | Entry::Title(label) | Entry::More(label, _) => *label,
+                Entry::Color(ApplyColor::Text(color)) => color.label(),
+                Entry::Color(ApplyColor::Highlight(color)) => color.label(),
+                Entry::Line => "-",
+            })
+            .collect()
     }
-    menu = menu.separator().label("Highlight color");
-    for color in HighlightColor::ALL {
-        menu = menu.menu(
-            color.label(),
-            Box::new(actions::ApplyColor::Highlight(color)),
+
+    fn inside(place: Place, name: &str) -> Vec<Entry> {
+        let found = entries(place).into_iter().find_map(|entry| match entry {
+            Entry::More(label, inside) if label == name => Some(inside),
+            _ => None,
+        });
+        found.expect("the submenu is there")
+    }
+
+    fn runs(place: Place, name: &str, action: &dyn Action) -> bool {
+        entries(place).iter().any(
+            |entry| matches!(entry, Entry::Command(label, it) if *label == name && it.partial_eq(action)),
+        )
+    }
+
+    #[test]
+    fn text_offers_comment_color_type_and_reset() {
+        let expected = [
+            "Cut", "Copy", "Paste", "-", "Comment", "Color", "Turn into", "Reset formatting",
+        ];
+        assert_eq!(labels(&entries(Place::Text)), expected);
+        assert_eq!(labels(&entries(Place::Selection)), expected);
+        assert!(runs(Place::Text, "Comment", &CommentAtCaret));
+        assert!(runs(Place::Selection, "Comment", &AddComment));
+    }
+
+    #[test]
+    fn a_cell_offers_its_table_instead() {
+        assert_eq!(labels(&entries(Place::Cell)), ["Cut", "Copy", "Paste", "-", "Table"]);
+        assert_eq!(
+            labels(&inside(Place::Cell, "Table")),
+            [
+                "Insert row above", "Insert row below", "Insert column left",
+                "Insert column right", "-", "Delete row", "Delete column",
+            ]
         );
     }
-    menu
+
+    #[test]
+    fn every_color_and_type_is_offered() {
+        let colors = inside(Place::Text, "Color");
+        assert_eq!(colors.len(), TextColor::ALL.len() + HighlightColor::ALL.len() + 2);
+        let headings = inside(Place::Text, "Turn into");
+        assert_eq!(headings.len(), TYPES.len());
+        let second = TurnInto { ty: types::HEADING, level: 2 };
+        assert!(headings.iter().any(
+            |entry| matches!(entry, Entry::Command("Heading 2", it) if it.partial_eq(&second)),
+        ));
+    }
 }
