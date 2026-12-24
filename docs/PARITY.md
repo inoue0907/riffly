@@ -5,6 +5,12 @@
 > font size and every colour is a token, so the page, gutter and typography numbers
 > quoted below are now defaults rather than constants. Item 39's palettes are the
 > template's own (see `assets/themes/riffly.json` and `apply_template_palette`).
+>
+> **Riffly no longer aims to be Notion-like.** It is a plain WYSIWYG editor: the gutter
+> (`+`, grip, drag to reorder, drag menu) is gone, typing `/` no longer opens a menu
+> (`Mod-/` does), a selection runs by character across blocks, and a right-click menu
+> holds what the drag menu held. Items 12, 17, 21–24 and 29 below describe the editor
+> as it was, and are not goals any more.
 
 Graded against `docs/research/tiptap-template-spec.md` §7 (42 items), §1–§6 for detail.
 

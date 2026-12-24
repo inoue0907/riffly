@@ -154,13 +154,15 @@ impl RifflyEditor {
         cx.notify();
     }
 
-    /// The range a new thread would cover: the selected text, or the whole
-    /// text of the first selected block.
+    /// The range a new thread would cover: the selected text, or its
+    /// first paragraph's part when it runs over several.
     fn comment_target(&self, cx: &App) -> Option<(BlockId, std::ops::Range<usize>)> {
         if self.has_block_selection() {
-            let id = self.selected_blocks().first().copied()?;
-            let ix = self.index_of(id)?;
-            return Some((id, 0..self.blocks[ix].text.len()));
+            let (ix, range) = self
+                .selected_slices()
+                .into_iter()
+                .find(|(_, range)| !range.is_empty())?;
+            return Some((self.blocks[ix].id, range));
         }
         self.selection(cx)
     }

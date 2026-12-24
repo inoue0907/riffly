@@ -4,7 +4,7 @@
 
 <img src="assets/icon/riffly.png" width="96" align="right" alt="">
 
-A block editor for quickly reading, reviewing and fixing markdown — the kind of file an
+A WYSIWYG editor for quickly reading, reviewing and fixing markdown — the kind of file an
 AI just wrote. Open it, riffle through it, fix what needs fixing, save. Written in Rust on
 [GPUI](https://www.gpui.rs) through [`gpui-kit`](https://github.com/longbridge/gpui-kit).
 
@@ -70,15 +70,15 @@ sudo apt install -y gcc g++ clang libfontconfig-dev libwayland-dev \
 - **Markdown input rules**: `# `, `## `, `### `, `- `, `* `, `+ `, `1. `, `[] `, `[x] `,
   `> `, ` ``` `, `---`, plus `**bold**`, `_italic_`, `~~strike~~`, `` `code` ``, `==mark==`
   and smart typography (`--`, `...`, `(c)`).
-- **Menus**: `/` block commands, `:` emoji, `@` mentions — one keyboard contract, filtered
+- **Menus**: `Mod+/` commands, `:` emoji, `@` mentions — one keyboard contract, filtered
   live, Enter commits, Escape closes and leaves the typed text alone.
 - **Selection toolbar**: turn-into, B/I/U/S/code, link editor, color palettes, more menu.
-- **Gutter**: hover `+` to insert a block, grip to select, drag to reorder, click for the
-  block menu (turn into, reset formatting, duplicate, copy, move, delete).
+- **Right-click menu**: cut, copy, paste, comment, color, turn into, reset formatting, and
+  the row and column commands in a table.
 - **Comments**: select text and comment on it — an amber anchor in the document, a thread
   popover with replies and Resolve, and clicking commented text opens its thread.
-- **Block selection**: drag across blocks or Shift+Click to select whole ones, then type
-  over them, format them, indent them or turn them all into something else.
+- **One continuous text**: a selection runs from character to character across paragraphs,
+  headings and lists; type over it, delete it, copy it or format it as in any document.
 - **Document undo/redo** with typing coalescing, clipboard as markdown (tables included),
   paste that becomes blocks.
 
@@ -197,7 +197,7 @@ derived from the `gpui-kit` theme in force and derived again whenever that chang
   not as literals at a call site. Floating surfaces use the framework's own popover
   treatment, so the slash menu and the toolbar cannot drift from the menus beside them.
 - **Sizes** are multiples of the theme's base font size — the window's `rem`. The page
-  column, its padding, the gutter, the indent per level, the marker column, block
+  column, its padding, the indent per level, the marker column, block
   margins, the heading scale, the table's text and every popover in the editor all
   move together when that base changes: the document zooms as one system instead of
   growing text inside fixed boxes. Radii come from the theme's radius tiers, so a
@@ -245,18 +245,18 @@ the app itself — press `F1`.
 | `Mod+Alt+0…3` | paragraph, heading 1–3 |
 | `Mod+Shift+7` / `8` / `9` | numbered, bullet, to-do list |
 | `Mod+Shift+B` / `Mod+Alt+C` | blockquote / code block |
-| `Enter` / `Shift+Enter` | split block / line break inside the block |
-| `Backspace` at block start | join with the block above, or lift it to a paragraph |
+| `Enter` / `Shift+Enter` | new paragraph / line break inside it |
+| `Backspace` at the start of a line | join with the text above, or turn it back into a paragraph |
 | `Tab` / `Shift+Tab` | nest / lift a list item |
-| `↑` `↓` `←` `→` at an edge | move to the neighbouring block |
-| `Shift+↑` `Shift+↓` at an edge | select whole blocks · `Mod+A` twice selects the document |
-| `Mod+D` / `Mod+Shift+Backspace` | duplicate / delete block |
-| `Mod+Shift+↑` `Mod+Shift+↓` | move the block |
+| `↑` `↓` `←` `→` at an edge | move to the neighbouring paragraph |
+| `Shift+↑` `Shift+↓` `Shift+←` `Shift+→` | extend the selection, across paragraphs too · `Mod+A` selects the document |
+| `Mod+D` / `Mod+Shift+Backspace` | duplicate / delete the paragraph or the selected ones |
+| `Mod+Shift+↑` `Mod+Shift+↓` | move the paragraph or the selected ones |
 | `Mod+Z` / `Mod+Shift+Z` / `Mod+Y` | undo / redo |
 | `Mod+Shift+M` | comment on the selection |
 | `Mod+Shift+E` / `Mod+Shift+2` / `Mod+Shift+I` | emoji menu / mention menu / image |
 | `Tab` / `Shift+Tab` in a table | next / previous cell; Tab in the last cell adds a row |
-| `Mod+/` | open the block menu · `Escape` closes menus, then selects the block |
+| `Mod+/` | open the command menu · `Escape` closes menus, then drops the selection |
 | `Mod+Shift+L` · `Mod+=` `Mod+-` `Mod+0` | switch palette · zoom the document (opt-in, see Theming) |
 
 ## Testing
@@ -270,7 +270,6 @@ live beside it in `src/editor/mark.rs`.
 cargo test --test editing        # UI integration tests
 RIFFLY_DEMO=toolbar cargo run    # open the window with the selection toolbar shown
 RIFFLY_DEMO=comment cargo run    # … with a comment thread open (also: slash, toolbar, caret)
-RIFFLY_GUTTER=always cargo run   # … with every block's gutter controls drawn, for screenshots
 ```
 
 ## Notes and limits

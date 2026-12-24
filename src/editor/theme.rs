@@ -96,10 +96,6 @@ pub struct EditorTheme {
     pub page_padding: Pixels,
     /// Space under the last block, clickable to append a paragraph.
     pub page_bottom: Pixels,
-    /// Reach either side of the column, where the handles live.
-    pub gutter_width: Pixels,
-    /// Width of the `+` and drag-handle pair.
-    pub gutter_controls_width: Pixels,
 
     // ---------------------------------------------------------------- rhythm
     /// Space above a block that follows another.
@@ -201,8 +197,6 @@ impl EditorTheme {
             page_width: rems(44.25),
             page_padding: rems(3.),
             page_bottom: rems(17.5),
-            gutter_width: rems(6.),
-            gutter_controls_width: rems(3.25),
 
             block_gap: rems(1.25),
             section_gap: rems(1.5),

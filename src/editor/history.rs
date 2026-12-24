@@ -79,10 +79,13 @@ impl RifflyEditor {
     }
 
     fn snapshot(&self, cx: &Context<Self>) -> Snapshot {
-        let caret = self.focused_id().and_then(|id| {
-            let ix = self.index_of(id)?;
-            Some((ix, self.blocks[ix].state.read(cx).cursor()))
-        });
+        let caret = self
+            .span_ends()
+            .and_then(|(low, _)| Some((self.index_of(low.block)?, low.offset)))
+            .or_else(|| {
+                let ix = self.index_of(self.focused_id()?)?;
+                Some((ix, self.blocks[ix].state.read(cx).cursor()))
+            });
         let threads = self
             .comment_threads()
             .iter()
@@ -118,7 +121,11 @@ impl RifflyEditor {
         self.history.last_step = None;
         self.suggestion = None;
         self.link_editor = None;
-        self.selected.clear();
+        self.span = None;
+        self.inner = None;
+        self.pending_join = None;
+        self.press = None;
+        self.context_menu = None;
         self.focused = None;
         self.blocks.clear();
 

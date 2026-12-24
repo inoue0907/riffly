@@ -11,7 +11,7 @@ use super::mark::MarkKind;
 /// What opened a suggestion menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
-    /// `/` — the block command menu.
+    /// `Mod+/` — the command menu.
     Slash,
     /// `:` — emoji by shortcode.
     Emoji,

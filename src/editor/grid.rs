@@ -424,9 +424,11 @@ impl RifflyEditor {
         });
         match found {
             Some(found) => self.focused_cell = Some(found),
-            // Nothing in a grid holds the caret. A popover that was opened
+            // Nothing in a grid holds the caret. A popover or menu opened
             // from a cell keeps it; anything else means the caret left.
-            None if self.link_editor_is_open() || self.comment_draft_is_open() => {}
+            None if self.link_editor_is_open()
+                || self.comment_draft_is_open()
+                || self.context_menu_is_open() => {}
             None if in_a_block || self.has_block_selection() => self.focused_cell = None,
             None => self.focused_cell = None,
         }
@@ -606,7 +608,7 @@ impl RifflyEditor {
     }
 
     /// Row and column edits aimed at whichever cell has the caret, which is
-    /// what the block menu's Table entries call.
+    /// what the right-click menu's Table entries call.
     pub fn insert_row_at_caret(
         &mut self,
         below: bool,

@@ -6,9 +6,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
-use gpui_kit::DragMoveEvent;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -24,7 +23,6 @@ use super::block::{
 };
 use gpui_kit::TestSupportExt as _;
 
-use super::gutter::DraggedBlock;
 use super::mark::{MarkKind, diff_edit};
 use super::theme::ActiveEditorTheme;
 
@@ -37,13 +35,11 @@ pub struct RifflyEditor {
     focus_handle: FocusHandle,
     /// Block whose input currently holds focus.
     pub(crate) focused: Option<BlockId>,
-    /// Review aid: show every block's gutter controls without hovering.
-    pub(crate) always_show_gutter: bool,
     /// Where each block sits on screen, refreshed every frame, so the pointer
     /// can be turned into a block.
     pub(crate) block_bounds: HashMap<BlockId, Bounds<Pixels>>,
-    /// The block a press started in, which anchors a drag selection.
-    pub(crate) mouse_anchor: Option<BlockId>,
+    /// The mouse button held down on the page, which anchors a drag.
+    pub(crate) press: Option<super::selection::Press>,
     /// Where each block's text was given room to start, refreshed per frame.
     pub(crate) text_slots: HashMap<BlockId, gpui_kit::Point<Pixels>>,
     /// Child text areas of blocks that hold a grid, keyed by block.
@@ -57,20 +53,23 @@ pub struct RifflyEditor {
     pub(crate) next_thread_id: u64,
     pub(crate) open_thread: Option<super::comments::ThreadId>,
     pub(crate) comment_draft: Option<super::comments::CommentDraft>,
-    /// Blocks selected as nodes, e.g. by a drag or Escape.
-    pub(crate) selected: Vec<BlockId>,
+    /// A selection reaching past one block's own text.
+    pub(crate) span: Option<super::selection::Span>,
+    /// A selection inside one block, while the page is the one extending it.
+    pub(crate) inner: Option<super::selection::Span>,
+    /// What is left to do once a replaced selection's text is committed.
+    pub(crate) pending_join: Option<super::selection::PendingJoin>,
     /// Width the text column last laid out at, for wrapping measurements.
     pub(crate) wrap_width: Pixels,
     /// The open suggestion menu, if any.
     pub(crate) suggestion: Option<super::slash::SuggestionMenu>,
     /// People offered by the `@` menu.
     pub(crate) mentions: Vec<super::suggestion::Mention>,
-    /// Where a dragged block would land.
-    pub(crate) drop_target: Option<super::gutter::DropTarget>,
-    /// The block options menu and the block it was opened from.
-    pub(crate) block_menu: Option<(BlockId, gpui_kit::Entity<gpui_kit::component::menu::PopupMenu>)>,
-    /// The block whose menu was last dismissed, and when.
-    pub(crate) block_menu_closed: Option<(BlockId, std::time::Instant)>,
+    /// The right-click menu and where it was opened.
+    pub(crate) context_menu: Option<(
+        gpui_kit::Point<Pixels>,
+        gpui_kit::Entity<gpui_kit::component::menu::PopupMenu>,
+    )>,
     /// The open link editor, if any.
     pub(crate) link_editor: Option<super::toolbar::LinkEditor>,
     /// Undo and redo for the document as a whole.
@@ -103,23 +102,22 @@ impl RifflyEditor {
             next_id: 1,
             focus_handle: cx.focus_handle(),
             focused: None,
-            always_show_gutter: false,
             block_bounds: HashMap::new(),
             text_slots: HashMap::new(),
-            mouse_anchor: None,
+            press: None,
             grids: HashMap::new(),
             focused_cell: None,
             comments: Vec::new(),
             next_thread_id: 1,
             open_thread: None,
             comment_draft: None,
-            selected: Vec::new(),
+            span: None,
+            inner: None,
+            pending_join: None,
             wrap_width: cx.editor_theme().page_width - cx.editor_theme().page_padding * 2.,
             suggestion: None,
             mentions: super::suggestion::default_mentions(),
-            drop_target: None,
-            block_menu: None,
-            block_menu_closed: None,
+            context_menu: None,
             link_editor: None,
             history: super::history::History::default(),
             measured_lengths: HashMap::new(),
@@ -178,7 +176,7 @@ impl RifflyEditor {
     /// The block that commands act on: the focused one, else the first.
     pub fn active_id(&self) -> Option<BlockId> {
         self.focused
-            .or_else(|| self.selected.first().copied())
+            .or_else(|| self.first_selected())
             .or_else(|| self.blocks.first().map(|b| b.id))
     }
 
@@ -199,6 +197,19 @@ impl RifflyEditor {
             .iter()
             .find(|block| block.state.focus_handle(cx).is_focused(window))
             .map(|block| block.id);
+        // Something moved the caret the selection hangs from — an arrow key, a
+        // command — so the rest of the selection goes with it.
+        if focused.is_some()
+            && self.press.is_none()
+            && self.pending_join.is_none()
+            && self
+                .first_selected()
+                .and_then(|id| self.block(id))
+                .is_some_and(|block| block.state.read(cx).value().as_ref() == block.text)
+            && !self.span_is_intact(cx)
+        {
+            self.drop_span(cx);
+        }
         if focused == self.focused {
             return focused.is_some();
         }
@@ -207,7 +218,10 @@ impl RifflyEditor {
             // the block it came from keeps it; anything else — a table cell,
             // another window — means no block holds the caret, and the
             // toolbar, the placeholder and every command have to know.
-            if self.link_editor_is_open() || self.comment_draft_is_open() {
+            if self.link_editor_is_open()
+                || self.comment_draft_is_open()
+                || self.context_menu_is_open()
+            {
                 return false;
             }
             self.focused = None;
@@ -215,15 +229,17 @@ impl RifflyEditor {
             return false;
         }
         self.focused = focused;
-        self.selected.clear();
+        if focused != self.first_selected() {
+            self.drop_span(cx);
+        }
         true
     }
 
     /// Hint a document that is nothing but one empty block, and any block
     /// that always hints.
     ///
-    /// Headings always name themselves. "Write, type '/' for commands…" is
-    /// for a blank page only: in a document being written, a hint that came
+    /// Headings always name themselves. "Start writing…" is for a
+    /// blank page only: in a document being written, a hint that came
     /// and went with the caret made empty lines flicker as it moved.
     pub(crate) fn sync_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let registry = BlockRegistry::global(cx);
@@ -248,12 +264,6 @@ impl RifflyEditor {
             let state = self.blocks[ix].state.clone();
             state.update(cx, |state, cx| state.set_placeholder(text, window, cx));
         }
-    }
-
-    /// Review aid: keep the gutter controls on screen for every block, for
-    /// screenshots taken without a pointer. Off unless an application asks.
-    pub fn show_gutter_always(&mut self) {
-        self.always_show_gutter = true;
     }
 
     /// Focus a block and select a byte range inside it.
@@ -295,13 +305,6 @@ impl RifflyEditor {
         Some(self.block(id)?.state.read(cx).scroll_offset())
     }
 
-    /// Forget a drop target, however the drag ended.
-    pub(crate) fn clear_drop_target(&mut self, cx: &mut Context<Self>) {
-        if self.drop_target.take().is_some() {
-            cx.notify();
-        }
-    }
-
     /// Repaint every block's inline marks, after something the colours are
     /// read from has changed.
     pub(crate) fn reapply_decorations(&mut self, cx: &mut Context<Self>) {
@@ -320,7 +323,7 @@ impl RifflyEditor {
     }
 
     /// The line height a block's input laid out with, which is the one the
-    /// markers and gutter controls have to line up against.
+    /// markers have to line up against.
     fn line_height_at(&self, ix: usize, cx: &App) -> Pixels {
         let layout = self.layout_at(ix, cx);
         self.blocks[ix]
@@ -478,10 +481,16 @@ impl RifflyEditor {
                 state,
                 window,
                 move |this, _state, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.on_block_changed(id, window, cx),
+                    InputEvent::Change => {
+                        this.absorb_replaced_span(id, window, cx);
+                        this.on_block_changed(id, window, cx);
+                        this.finish_pending_join(window, cx);
+                    }
                     InputEvent::Focus => {
                         this.focused = Some(id);
-                        this.selected.clear();
+                        if this.first_selected() != Some(id) {
+                            this.drop_span(cx);
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -492,7 +501,16 @@ impl RifflyEditor {
             // The block is sized from what the input shows, so when that
             // grows or shrinks, size it again — otherwise long Japanese text
             // being typed outgrows its box and the box scrolls.
-            cx.observe(state, move |this, state, cx| {
+            //
+            // The commit also comes without a change when it leaves the text as
+            // the composition showed it, so a selection the composition
+            // replaced is joined up from here once it is over.
+            cx.observe_in(state, window, move |this, state, window, cx| {
+                this.absorb_replaced_span(id, window, cx);
+                if this.pending_join.is_some() && !this.is_composing(id, window, cx) {
+                    this.on_block_changed(id, window, cx);
+                    this.finish_pending_join(window, cx);
+                }
                 let shown = state.read(cx).value().len();
                 if this.measured_lengths.get(&id) != Some(&shown) {
                     this.remeasure(id, cx);
@@ -554,7 +572,15 @@ impl RifflyEditor {
         if self.focused_cell.is_some_and(|(block, _)| block == id) {
             self.focused_cell = None;
         }
-        self.selected.retain(|s| *s != id);
+        if self
+            .span
+            .is_some_and(|span| span.anchor.block == id || span.head.block == id)
+        {
+            self.span = None;
+        }
+        if self.inner.is_some_and(|span| span.anchor.block == id) {
+            self.inner = None;
+        }
         cx.emit(DocumentChanged);
         cx.notify();
     }
@@ -627,7 +653,9 @@ impl RifflyEditor {
         if new_text == self.blocks[ix].text {
             return;
         }
-        self.record(super::history::Step::Typing, cx);
+        if self.pending_join.is_none() {
+            self.record(super::history::Step::Typing, cx);
+        }
         let old_text = std::mem::replace(&mut self.blocks[ix].text, new_text.clone());
 
         let edit = diff_edit(&old_text, &new_text);
@@ -727,10 +755,19 @@ impl RifflyEditor {
             runs = vec![(0..self.blocks[ix].text.len(), vec![MarkKind::Strike])];
         }
 
-        let decorations: Vec<_> = runs
+        let selected = self.painted_selection(ix, cx);
+        let selection = cx.theme().selection;
+        let decorations: Vec<_> = cut_runs(runs, selected.clone())
             .into_iter()
             .map(|(range, kinds)| {
-                gpui_kit::component::input::TextDecoration::new(range, highlight_style(&kinds, cx))
+                let mut style = highlight_style(&kinds, cx);
+                if selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.contains(&range.start))
+                {
+                    style.background_color = Some(selection);
+                }
+                gpui_kit::component::input::TextDecoration::new(range, style)
             })
             .collect();
 
@@ -759,8 +796,17 @@ impl RifflyEditor {
     ) {
         let Some(ix) = self.index_of(id) else { return };
         if !self.spec_at(ix, cx).caps().textual {
+            self.drop_span(cx);
             self.focused = None;
-            self.selected = vec![id];
+            let at = super::selection::Position {
+                block: id,
+                offset: 0,
+            };
+            self.span = Some(super::selection::Span {
+                anchor: at,
+                head: at,
+                goal: None,
+            });
             self.focus_handle.focus(window, cx);
             cx.notify();
             return;
@@ -771,8 +817,8 @@ impl RifflyEditor {
             Caret::End => len,
             Caret::At(offset) => offset.min(len),
         };
+        self.drop_span(cx);
         self.focused = Some(id);
-        self.selected.clear();
         self.blocks[ix].state.update(cx, |state, cx| {
             state.focus(window, cx);
             state.set_selected_range(offset..offset, cx);
@@ -997,7 +1043,6 @@ impl RifflyEditor {
             id: block.id,
             ix,
             grid: self.grids.get(&block.id),
-            reveal_controls: self.always_show_gutter,
             line_height: self.line_height_at(ix, cx),
             leading_width: self.layout_at(ix, cx).leading_width,
             theme: super::theme::EditorTheme::shared(cx),
@@ -1005,7 +1050,7 @@ impl RifflyEditor {
             text: &block.text,
             indent: block.indent,
             focused: self.focused == Some(block.id),
-            selected: self.selected.contains(&block.id),
+            selected: self.shows_as_selected(ix, cx),
             ordinal: self.list_ordinal(ix),
             editor: cx.entity().downgrade(),
         }
@@ -1115,10 +1160,9 @@ impl RifflyEditor {
             layout.margin_top
         };
 
-        let selected = self.selected.contains(&id);
+        let selected = self.shows_as_selected(ix, cx);
+        let empty_line = self.selects_empty_line(ix, cx);
         let probe = self.bounds_probe(id, cx);
-        let gutter = self.render_gutter(ix, window, cx);
-        let indicator = self.drop_indicator(ix, cx);
 
         div()
             .id(("block", id.0 as usize))
@@ -1129,14 +1173,8 @@ impl RifflyEditor {
             .w_full()
             .mt(margin_top)
             .mb(layout.margin_bottom)
-            // The row reaches into the left margin so hovering it covers the
-            // gutter controls, which live in that reach.
-            .ml(-cx.editor_theme().gutter_controls_width)
-            .pl(cx.editor_theme().gutter_controls_width
-                + cx.editor_theme().indent_width * indent as f32)
+            .pl(cx.editor_theme().indent_width * indent as f32)
             .child(
-                // The tint belongs to the block, not to the gutter the row
-                // reaches into, so it goes on the content rather than the row.
                 div()
                     .w_full()
                     .when(selected, |this| {
@@ -1145,18 +1183,19 @@ impl RifflyEditor {
                     })
                     .child(wrapped),
             )
-            // The gutter is placed absolutely, so it can come after the content
-            // and be drawn over it. A press on the handle then reaches the
-            // handle first, which keeps it from the text input whose box
-            // reaches a little way left of the text, under the handle.
-            .child(gutter)
-            .children(indicator)
-            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedBlock>, _, cx| {
-                this.on_drag_over(ix, event, cx)
-            }))
-            .on_drop(cx.listener(move |this, dragged: &DraggedBlock, _, cx| {
-                this.on_drop_block(dragged, cx)
-            }))
+            // An empty line has no text to paint, so a selection running
+            // through it leaves a sliver where the line break is.
+            .when(empty_line, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(cx.editor_theme().indent_width * indent as f32)
+                        .top_0()
+                        .bottom_0()
+                        .w(px(4.))
+                        .bg(cx.theme().selection),
+                )
+            })
             .into_any_element()
     }
 
@@ -1168,9 +1207,8 @@ impl RifflyEditor {
 
     /// Where a block sits on screen as of the last frame.
     ///
-    /// The origin is the block's *content* corner — past the gutter the row
-    /// reaches into and past any indent — while the size is the row's, which
-    /// includes that reach. Consumers here use the origin and the height.
+    /// The origin is the block's *content* corner, past any indent, while the
+    /// size is the row's.
     pub fn block_bounds(&self, id: BlockId) -> Option<Bounds<Pixels>> {
         self.block_bounds.get(&id).copied()
     }
@@ -1341,7 +1379,8 @@ impl Render for RifflyEditor {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
 
-        self.with_key_handlers(root, cx)
+        let page = self
+            .with_key_handlers(root, cx)
             // A click anywhere in the page dismisses an open suggestion menu,
             // the way clicking away from a popover closes it.
             .on_mouse_down(
@@ -1352,15 +1391,9 @@ impl Render for RifflyEditor {
                 }),
             )
             .capture_any_mouse_down(cx.listener(Self::on_page_mouse_down))
+            .capture_any_mouse_down(cx.listener(Self::on_page_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_page_mouse_move))
             .capture_any_mouse_up(cx.listener(Self::on_page_mouse_up))
-            // A drag let go anywhere — over the margin, the trailing space,
-            // another window — ends it. Bubble phase, so a row that was
-            // dropped on has already taken the drop.
-            .on_mouse_up(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, _window, cx| this.clear_drop_target(cx)),
-            )
             .child(
                 v_flex()
                     .id("page")
@@ -1396,7 +1429,14 @@ impl Render for RifflyEditor {
             .children(self.render_suggestion_menu(window, cx))
             .children(self.render_selection_toolbar(window, cx))
             .children(self.render_link_editor(window, cx))
-            .children(self.render_comment_popover(window, cx))
+            .children(self.render_comment_popover(window, cx));
+
+        // Beside the page rather than in it: the menu's own arrow keys and
+        // Escape must not reach the page's handlers.
+        div()
+            .size_full()
+            .child(page)
+            .children(self.render_context_menu(cx))
     }
 }
 
@@ -1498,3 +1538,33 @@ impl RifflyEditor {
 /// keeps on the left of a document input (it has no line numbers) and the
 /// margin it keeps on the right, ten pixels each in gpui-kit.
 const INPUT_WRAP_MARGIN: Pixels = px(20.);
+
+/// Split decoration runs at the ends of a selection, and add the parts of it
+/// no run covers, so each piece is wholly selected or wholly not.
+fn cut_runs(
+    runs: Vec<(Range<usize>, Vec<MarkKind>)>,
+    selected: Option<Range<usize>>,
+) -> Vec<(Range<usize>, Vec<MarkKind>)> {
+    let Some(selected) = selected else {
+        return runs;
+    };
+    let mut pieces = Vec::new();
+    let mut covered = selected.start;
+    for (range, kinds) in runs {
+        if range.start > covered && covered < selected.end {
+            pieces.push((covered..range.start.min(selected.end), Vec::new()));
+        }
+        let mut at = range.start;
+        for edge in [selected.start, selected.end, range.end] {
+            if edge > at && edge <= range.end {
+                pieces.push((at..edge, kinds.clone()));
+                at = edge;
+            }
+        }
+        covered = covered.max(range.end);
+    }
+    if covered < selected.end {
+        pieces.push((covered..selected.end, Vec::new()));
+    }
+    pieces
+}

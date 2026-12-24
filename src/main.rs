@@ -69,11 +69,6 @@ fn open_demo_state(editor: &mut RifflyEditor, window: &mut Window, cx: &mut Cont
     if std::env::var("RIFFLY_DEMO").is_ok() {
         window.activate_window();
     }
-    // The gutter aid is its own switch, so it cannot ride along with a demo
-    // that was asked for something else.
-    if std::env::var("RIFFLY_GUTTER").as_deref() == Ok("always") {
-        editor.show_gutter_always();
-    }
     match std::env::var("RIFFLY_DEMO").as_deref() {
         Ok("toolbar") => editor.select_text_in_block(3, 0..12, window, cx),
         Ok("focus") => editor.select_text_in_block(3, 5..5, window, cx),
@@ -177,8 +172,8 @@ fn main() {
 
         // Review aid: `RIFFLY_THEME=dark` starts in the dark palette, and
         // `RIFFLY_FONT_SIZE=<px>` changes the base the document is measured
-        // in — the whole editor scales with it, headings and gutters and
-        // tables together.
+        // in — the whole editor scales with it, headings and tables
+        // together.
         // Otherwise the palette is the one picked last time, or the
         // system's when none has been picked.
         let config_dir = workspace::default_config_dir();
