@@ -7,7 +7,7 @@ sources:
   - id: riffly-behaviour
     resource: https://github.com/inoue0907/Riffly/tree/0ae2044
     title: Riffly at commit 0ae2044, whose observed behaviour this describes
-generated: { by: "claude-code/claude-opus-5-6", at: "2026-12-24T11:05:46Z" }
+generated: { by: "claude-code/claude-opus-5-6", at: "2026-12-24T13:23:02Z" }
 ---
 
 A mark covers a byte range of one block's text. Ranges of the same mark that touch are one range.
@@ -62,6 +62,28 @@ At the start of a paragraph, outside code and tables, these prefixes change its 
 A prefix does nothing in a paragraph that already has that type.
 
 Outside code these are replaced as they are typed: `(c)` ©, `(r)` ®, `(tm)` ™, `...` …, `<-` ←, `->` →, `--` –, `!=` ≠, `<=` ≤, `>=` ≥, `+/-` ±. A rule typed as `---` still works.
+
+# In a Markdown file
+
+| Mark | Written as |
+|---|---|
+| Bold | `**a**` |
+| Italic | `*a*` |
+| Strike | `~~a~~` |
+| Code | `` `a` `` |
+| Highlight, default | `==a==` |
+| Link | `[a](address)` |
+| Underline | `<u>a</u>` |
+| Superscript, Subscript | `<sup>a</sup>`, `<sub>a</sub>` |
+| Highlight in a colour | `<mark style="background-color: green">a</mark>` |
+| Text colour | `<span style="color: red">a</span>` |
+| Mention | `<span class="mention" data-mention="name">a</span>` |
+| Comment | not written |
+
+* A sign that would not be read back in its place gives way to a tag: `<strong>`, `<em>`, `<s>`, `<code>` or `<mark>`. Bold ending in `。` with a letter right after it is one such place.
+* A character of the text that would be read as a sign gets a `\` in front.
+* These are read back, and so are `__a__`, `_a_`, `<b>`, `<i>` and `<del>`. Any other tag stays in the text as it is.
+* The source of code blocks and tables is taken as it is, both ways.
 
 # Links
 

@@ -7,7 +7,7 @@ sources:
   - id: riffly-behaviour
     resource: https://github.com/inoue0907/Riffly/tree/0ae2044
     title: Riffly at commit 0ae2044, whose observed behaviour this describes
-generated: { by: "claude-code/claude-opus-5-6", at: "2026-12-24T11:05:46Z" }
+generated: { by: "claude-code/claude-opus-5-6", at: "2026-12-24T13:23:02Z" }
 ---
 
 The rules below apply to every text paragraph: paragraph, heading, list item, quote, callout and toggle. [Special paragraphs](blocks.md) lists what code, tables and images do differently.
@@ -63,8 +63,8 @@ Turn into, duplicate, delete, move up and move down act on every paragraph the s
 # Clipboard
 
 * Copying within one paragraph gives its plain text.
-* Copying across paragraphs gives markdown, with a blank line between blocks: `world\n\nmiddle\n\nGoodbye`. The first and last block give only their selected part. Tables come out as markdown tables.
-* Pasting one line inserts it at the caret. Pasting several lines makes a paragraph of each, reading the markdown line prefixes. In a code block and in a table cell the text is inserted as it is.
+* Copying across paragraphs gives markdown, [marks](formatting.md) included, with a blank line between blocks: `world\n\nmiddle\n\nGoodbye`. The first and last block give only their selected part. Tables come out as markdown tables.
+* Pasting one line inserts it at the caret. Pasting several lines makes a paragraph of each, reading the markdown line prefixes. Marks spelled in the pasted text are read too. In a code block and in a table cell the text is inserted as it is.
 
 # Undo
 

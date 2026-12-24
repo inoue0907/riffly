@@ -4,12 +4,13 @@
 //! The format is the one the clipboard already speaks (`page/clipboard.rs`),
 //! with the node types it has no syntax for spelled the way common markdown
 //! dialects spell them: an image is `![alt](src)` and a callout is a GitHub
-//! alert, `> [!NOTE]`. Inline marks are not written, so a file keeps the
-//! document's structure and text but not its formatting or its comments.
+//! alert, `> [!NOTE]`. Marks inside a paragraph are spelled by `inline.rs`.
+//! Comments are not written.
 
 use gpui_kit::App;
 
 use super::block::{BlockAttrs, BlockContent, table_content, types};
+use super::inline;
 use super::page::Page;
 use super::view::RifflyEditor;
 
@@ -41,14 +42,19 @@ pub fn write(page: &Page) -> String {
 /// One block as markdown; `number` is what a numbered item shows.
 pub fn block_text(block: &BlockContent, number: u64) -> String {
     let indent = "    ".repeat(block.indent);
-    let text = &block.text;
+    let text = &spelled(block);
     match block.ty.as_ref() {
         types::HEADING => {
             format!("{} {text}", "#".repeat(block.attrs.level.clamp(1, 6) as usize))
         }
         // Markdown has no toggle. A bullet keeps its text, and what is nested
         // under it nested.
-        types::BULLET_LIST | types::TOGGLE => format!("{indent}- {text}"),
+        types::BULLET_LIST | types::TOGGLE => {
+            // Dashes after a dash are a rule.
+            let first = text.lines().next().unwrap_or_default();
+            let bullet = if is_rule(&format!("- {first}")) { '*' } else { '-' };
+            format!("{indent}{bullet} {text}")
+        }
         types::ORDERED_LIST => format!("{indent}{number}. {text}"),
         types::TASK_LIST => {
             format!("{indent}- [{}] {text}", if block.attrs.checked { "x" } else { " " })
@@ -67,6 +73,63 @@ pub fn block_text(block: &BlockContent, number: u64) -> String {
         types::TABLE => table_text(&block.rows),
         _ => format!("{indent}{text}"),
     }
+}
+
+/// A block's text with its marks spelled, and with what would be read as
+/// another block at the start of a line kept from it.
+fn spelled(block: &BlockContent) -> String {
+    let text = &block.text;
+    if !block.is_prose() {
+        return text.clone();
+    }
+    let mut guards = Vec::new();
+    let mut cuts = Vec::new();
+    let mut start = 0;
+    for (ix, line) in text.split('\n').enumerate() {
+        let first = start + line.len() - line.trim_start().len();
+        match block.ty.as_ref() {
+            types::BLOCKQUOTE => {
+                if ix == 0 && line.starts_with(CALLOUT_PREFIX) {
+                    guards.push(start);
+                }
+            }
+            types::CALLOUT => {}
+            types::BULLET_LIST | types::TOGGLE if ix == 0 => {
+                let item = format!("- {line}");
+                if list_item(&item).is_some_and(|(ty, ..)| ty == types::TASK_LIST) {
+                    guards.push(start);
+                }
+            }
+            types::HEADING | types::ORDERED_LIST | types::TASK_LIST if ix == 0 => {}
+            ty => {
+                let starts = starts_block(line.trim_start());
+                // Backslashes are only read before some characters, so the
+                // others still start a block, which no mark reaches into.
+                if starts && b"*_`!".contains(&text.as_bytes()[first]) {
+                    guards.push(first);
+                } else if starts {
+                    cuts.push(start);
+                }
+                // These are one line in a file: what follows is a paragraph.
+                if ix == 1 && ty != types::PARAGRAPH {
+                    cuts.push(start);
+                }
+            }
+        }
+        start += line.len() + 1;
+    }
+    cuts.dedup();
+    inline::write(text, &block.marks, &guards, &cuts)
+}
+
+/// Whether a line of a paragraph would be read as a block of its own.
+fn starts_block(line: &str) -> bool {
+    line.starts_with("```")
+        || line.starts_with('>')
+        || heading(line).is_some()
+        || is_rule(line)
+        || image(line).is_some()
+        || list_item(line).is_some()
 }
 
 fn table_text(rows: &[Vec<String>]) -> String {
@@ -186,6 +249,12 @@ fn list_item(line: &str) -> Option<(&'static str, BlockAttrs, &str)> {
     None
 }
 
+/// A block of prose, with the marks its source spells.
+fn prose(ty: &'static str, source: &str) -> BlockContent {
+    let (text, marks) = inline::parse(source);
+    BlockContent::new(ty, text).with_marks(marks)
+}
+
 /// Read a markdown document into blocks.
 pub fn parse(source: &str) -> Vec<BlockContent> {
     let lines: Vec<&str> = source.lines().collect();
@@ -198,7 +267,7 @@ pub fn parse(source: &str) -> Vec<BlockContent> {
 
     let flush = |paragraph: &mut Vec<&str>, indent: usize, blocks: &mut Vec<BlockContent>| {
         if !paragraph.is_empty() {
-            blocks.push(BlockContent::paragraph(paragraph.join("\n")).with_indent(indent));
+            blocks.push(prose(types::PARAGRAPH, &paragraph.join("\n")).with_indent(indent));
             paragraph.clear();
         }
     };
@@ -235,9 +304,7 @@ pub fn parse(source: &str) -> Vec<BlockContent> {
 
         if let Some((level, text)) = heading(line) {
             flush(&mut paragraph, paragraph_indent, &mut blocks);
-            blocks.push(
-                BlockContent::new(types::HEADING, text).with_attrs(BlockAttrs::level(level)),
-            );
+            blocks.push(prose(types::HEADING, text).with_attrs(BlockAttrs::level(level)));
             ix += 1;
             continue;
         }
@@ -297,19 +364,19 @@ pub fn parse(source: &str) -> Vec<BlockContent> {
                     // `> [!NOTE] text` on one line.
                     let mut rest = vec![first[CALLOUT_PREFIX.len()..].trim_start()];
                     rest.extend_from_slice(&quoted[1..]);
-                    blocks.push(BlockContent::new(types::CALLOUT, rest.join("\n")));
+                    blocks.push(prose(types::CALLOUT, &rest.join("\n")));
                     continue;
                 }
                 _ => (types::BLOCKQUOTE, &quoted[..]),
             };
-            blocks.push(BlockContent::new(ty, quoted.join("\n")));
+            blocks.push(prose(ty, &quoted.join("\n")));
             continue;
         }
 
         if let Some((ty, attrs, text)) = list_item(line) {
             flush(&mut paragraph, paragraph_indent, &mut blocks);
             blocks.push(
-                BlockContent::new(ty, text)
+                prose(ty, text)
                     .with_attrs(attrs)
                     .with_indent(indent),
             );
@@ -329,6 +396,7 @@ pub fn parse(source: &str) -> Vec<BlockContent> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::mark::{Mark, MarkKind, MarkList};
     use super::*;
 
     fn kinds(blocks: &[BlockContent]) -> Vec<(String, String)> {
@@ -382,6 +450,95 @@ mod tests {
         let indents: Vec<usize> = blocks.iter().map(|block| block.indent).collect();
         assert_eq!(indents, [0, 1, 1]);
         assert_eq!(blocks[1].text, "Nested two");
+    }
+
+    fn saved(block: BlockContent) -> String {
+        block_text(&block, 1)
+    }
+
+    fn bold(ty: &'static str, text: &str) -> BlockContent {
+        let marks = MarkList::from_marks(vec![Mark::new(MarkKind::Bold, 0..text.len())]);
+        BlockContent::new(ty, text).with_marks(marks)
+    }
+
+    #[test]
+    fn marks_are_kept_in_every_block_of_prose() {
+        let source = "# A **b**\n\nSome *text*\nand `code`\n\n- [one](two.md)\n\n    1. ~~three~~\n\n\
+            - [x] ==four==\n\n> five **six**\n> *seven*\n\n> [!NOTE]\n> <u>eight</u>\n";
+        let blocks = parse(source);
+        assert!(blocks.iter().all(|block| !block.marks.is_empty()), "{blocks:?}");
+        assert_eq!(blocks[1].text, "Some text\nand code");
+        assert_eq!(write(&Page::new(blocks)), source);
+    }
+
+    #[test]
+    fn code_and_tables_are_not_read_for_marks() {
+        let source = "```\n**a** \\*\n```\n\n| **b** |\n| --- |\n| `c` |\n";
+        let blocks = parse(source);
+        assert_eq!(blocks[0].text, "**a** \\*");
+        assert_eq!(blocks[1].rows[0][0], "**b**");
+        assert_eq!(write(&Page::new(blocks)), source);
+    }
+
+    #[test]
+    fn text_does_not_turn_into_another_block() {
+        for text in ["* a", "***", "a\n_ _ _", "```\nb", "![a](b)", "a\n* b"] {
+            let file = saved(BlockContent::paragraph(text));
+            assert_eq!(kinds(&parse(&file)), [("paragraph".into(), text.into())], "{file}");
+        }
+        let item = saved(BlockContent::new(types::BULLET_LIST, "[ ] a"));
+        assert_eq!(item, "- \\[ ] a");
+        assert_eq!(kinds(&parse(&item)), [("bulletList".into(), "[ ] a".into())]);
+        let quote = saved(BlockContent::new(types::BLOCKQUOTE, "[!NOTE] a"));
+        assert_eq!(kinds(&parse(&quote)), [("blockquote".into(), "[!NOTE] a".into())]);
+    }
+
+    #[test]
+    fn a_file_saved_again_reads_the_same() {
+        let pieces = ["a", "b c", "*", "_", "`", "```", "- ", "1. ", "# ", "> ", "[ ] ", "[!NOTE]",
+            "![a](b)", "---", "\\", "~~", "==", "<", "$", "\nd", "\n- ", "\n* ", "\n# ", "日本"];
+        let kinds = [types::PARAGRAPH, types::HEADING, types::BULLET_LIST, types::ORDERED_LIST,
+            types::TASK_LIST, types::BLOCKQUOTE, types::CALLOUT];
+        let marks = [MarkKind::Bold, MarkKind::Italic, MarkKind::Code, MarkKind::Underline];
+        let mut state = 7u64;
+        let mut next = |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        for round in 0..20_000 {
+            let text: String = (0..1 + next(6)).map(|_| pieces[next(pieces.len())]).collect();
+            let text = text.trim();
+            let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            if ends.is_empty() {
+                continue;
+            }
+            let (a, b) = (ends[next(ends.len())], ends[next(ends.len())]);
+            let mark = Mark::new(marks[next(marks.len())].clone(), a.min(b)..a.max(b));
+            let marks = if a == b { vec![] } else { vec![mark] };
+            let block = BlockContent::new(kinds[next(kinds.len())], text)
+                .with_marks(MarkList::from_marks(marks));
+            let file = write(&Page::new(vec![block.clone()]));
+            let again = write(&Page::new(parse(&file)));
+            // Spaces at the ends of a text are not kept by every block.
+            let content = |file: &str| -> Vec<(String, String, Vec<Mark>)> {
+                let blocks = parse(file).into_iter();
+                let read = blocks.map(|block| {
+                    let marks = block.marks.iter().cloned().collect();
+                    (block.ty.to_string(), block.text.trim().to_string(), marks)
+                });
+                read.filter(|(_, text, _)| !text.is_empty()).collect()
+            };
+            assert_eq!(content(&again), content(&file), "round {round}: {block:?}\n{file}{again}");
+        }
+    }
+
+    #[test]
+    fn a_mark_ends_where_a_file_starts_another_block() {
+        let file = saved(bold(types::PARAGRAPH, "a\n- b"));
+        assert_eq!(file, "**a**\n**- b**");
+        let file = saved(bold(types::HEADING, "a\nb"));
+        assert_eq!(file, "# **a**\n**b**");
+        assert!(parse(&file).iter().all(|block| block.marks.iter().count() == 1));
     }
 
     #[test]

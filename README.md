@@ -69,9 +69,10 @@ cargo run -- notes.md a.md   # open files in tabs
 - **Comments**: threads on a stretch of text, to reply to, resolve and step through.
 - **Input methods**: Japanese and other composed text is typed in place.
 
-A `.md` file keeps the document's structure and text. Formatting applied inside a
-paragraph and comments are not written to it, and markup already in the file, such as
-`**bold**`, is shown and saved as it stands. Save as `.html` to keep the formatting.
+A `.md` file keeps the document's structure, text and formatting: `**bold**` in the file
+is shown as bold and saved as bold. Formatting Markdown has no sign for, such as
+underline and colours, is written as HTML tags. Comments are not written, and code and
+tables show and keep any markup as it stands.
 
 ### Keys
 
