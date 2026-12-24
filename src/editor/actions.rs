@@ -1,23 +1,19 @@
-//! Actions and key bindings, named after the Tiptap commands they run.
+//! What the keys, the menus and the toolbars ask of the editor, and the keys.
+//!
+//! The clipboard's three actions are the component library's own
+//! (`component::input::{Cut, Copy, Paste}`), so one menu serves the page and
+//! the text fields beside it.
 
 use gpui_kit::component::input;
 use gpui_kit::{Action, App, KeyBinding, actions};
-use serde::Deserialize;
 
 use super::mark::{HighlightColor, TextColor};
 
-/// Setting a code block's language, dispatched by its language menu.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Action)]
-#[action(namespace = riffly, no_json)]
-pub struct SetCodeLanguage(pub &'static str);
-
-/// Applying one of the palette colors, dispatched by the color menus.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Action)]
-#[action(namespace = riffly, no_json)]
-pub enum ApplyColor {
-    Text(TextColor),
-    Highlight(HighlightColor),
-}
+/// Key context of the page itself.
+pub const CONTEXT: &str = "RifflyEditor";
+/// Key context of the small boxes over it, which have text fields of their
+/// own: only the comment keys reach the document from there.
+pub const BOX_CONTEXT: &str = "RifflyEditorBox";
 
 actions!(
     riffly,
@@ -30,8 +26,19 @@ actions!(
         ToggleHighlight,
         ToggleSuperscript,
         ToggleSubscript,
-        SetLink,
         ClearMarks,
+        EditLink,
+        AddComment,
+        CommentAtCaret,
+        NextComment,
+        PreviousComment,
+        ResolveComment,
+        DeleteComment,
+        OpenCommandMenu,
+        OpenEmojiMenu,
+        OpenMentionMenu,
+        InsertImage,
+        InsertRule,
         SetParagraph,
         SetHeading1,
         SetHeading2,
@@ -41,133 +48,163 @@ actions!(
         ToggleTaskList,
         ToggleBlockquote,
         ToggleCodeBlock,
-        SetHorizontalRule,
-        OpenSlashMenu,
-        AddComment,
+        DuplicateParagraph,
+        DeleteParagraph,
+        MoveParagraphUp,
+        MoveParagraphDown,
+        CopyParagraph,
+        Enter,
+        LineBreak,
+        Flip,
+        Nest,
+        Lift,
         InsertRowAbove,
         InsertRowBelow,
         InsertColumnLeft,
         InsertColumnRight,
         DeleteRow,
         DeleteColumn,
-        OpenEmojiMenu,
-        OpenMentionMenu,
-        InsertImage,
-        DuplicateBlock,
-        DeleteBlock,
-        MoveBlockUp,
-        MoveBlockDown,
-        SelectBlock,
-        CopyBlock,
-        CommentAtCaret,
-        NextComment,
-        PreviousComment,
-        ResolveComment,
-        DeleteComment,
+        MoveLeft,
+        MoveRight,
+        MoveUp,
+        MoveDown,
+        MoveWordLeft,
+        MoveWordRight,
+        MoveRowStart,
+        MoveRowEnd,
+        MovePageStart,
+        MovePageEnd,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectRowStart,
+        SelectRowEnd,
+        SelectPageStart,
+        SelectPageEnd,
+        PageUp,
+        PageDown,
+        SelectAll,
+        Backspace,
+        Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
+        Undo,
+        Redo,
+        Escape,
     ]
 );
 
-/// Key context of the editor surface; bindings below resolve inside it.
-pub const CONTEXT: &str = "RifflyEditor";
+/// Colour the selected characters, or what is typed next.
+#[derive(Clone, Copy, Debug, PartialEq, Action)]
+#[action(namespace = riffly, no_json)]
+pub enum ApplyColor {
+    Text(TextColor),
+    Highlight(HighlightColor),
+}
 
-pub fn init(cx: &mut App) {
+/// Turn the selected blocks into another type, a heading with its level.
+#[derive(Clone, Copy, Debug, PartialEq, Action)]
+#[action(namespace = riffly, no_json)]
+pub struct TurnInto {
+    pub ty: &'static str,
+    pub level: u8,
+}
+
+pub(super) fn bind_keys(cx: &mut App) {
+    let page = Some(CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("secondary-b", ToggleBold, Some(CONTEXT)),
-        KeyBinding::new("secondary-i", ToggleItalic, Some(CONTEXT)),
-        KeyBinding::new("secondary-u", ToggleUnderline, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-s", ToggleStrike, Some(CONTEXT)),
-        KeyBinding::new("secondary-e", ToggleCode, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-h", ToggleHighlight, Some(CONTEXT)),
-        KeyBinding::new("secondary-.", ToggleSuperscript, Some(CONTEXT)),
-        KeyBinding::new("secondary-,", ToggleSubscript, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-k", SetLink, Some(CONTEXT)),
-        KeyBinding::new("secondary-/", OpenSlashMenu, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-m", AddComment, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-e", OpenEmojiMenu, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-2", OpenMentionMenu, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-i", InsertImage, Some(CONTEXT)),
-        KeyBinding::new("secondary-r", ClearMarks, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-0", SetParagraph, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-1", SetHeading1, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-2", SetHeading2, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-3", SetHeading3, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-8", ToggleBulletList, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-7", ToggleOrderedList, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-9", ToggleTaskList, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-b", ToggleBlockquote, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-c", ToggleCodeBlock, Some(CONTEXT)),
-        KeyBinding::new("secondary-d", DuplicateBlock, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-backspace", DeleteBlock, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-up", MoveBlockUp, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-down", MoveBlockDown, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-c", CopyBlock, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-h", SetHorizontalRule, Some(CONTEXT)),
-        // Comments: open the one under the caret (or start one on the
-        // selection), walk them, resolve or delete the one in view.
-        KeyBinding::new("secondary-alt-m", CommentAtCaret, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-n", NextComment, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-p", PreviousComment, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-r", ResolveComment, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-shift-m", DeleteComment, Some(CONTEXT)),
-        // Tables, from inside a cell.
-        KeyBinding::new("secondary-alt-enter", InsertRowBelow, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-shift-enter", InsertRowAbove, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-]", InsertColumnRight, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-[", InsertColumnLeft, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-backspace", DeleteRow, Some(CONTEXT)),
-        KeyBinding::new("secondary-alt-shift-backspace", DeleteColumn, Some(CONTEXT)),
-        // With an image, a rule or a table selected the caret is out of the
-        // inputs, so the editing keys are bound here as well as in the `Input` context.
-        KeyBinding::new("escape", input::Escape, Some(CONTEXT)),
-        KeyBinding::new("backspace", input::Backspace, Some(CONTEXT)),
-        KeyBinding::new("delete", input::Delete, Some(CONTEXT)),
-        KeyBinding::new("secondary-c", input::Copy, Some(CONTEXT)),
-        KeyBinding::new("secondary-x", input::Cut, Some(CONTEXT)),
-        KeyBinding::new("up", input::MoveUp, Some(CONTEXT)),
-        KeyBinding::new("down", input::MoveDown, Some(CONTEXT)),
-        KeyBinding::new("shift-up", gpui_kit::base::actions::SelectUp, Some(CONTEXT)),
-        KeyBinding::new(
-            "shift-down",
-            gpui_kit::base::actions::SelectDown,
-            Some(CONTEXT),
-        ),
-        KeyBinding::new("left", input::MoveLeft, Some(CONTEXT)),
-        KeyBinding::new("right", input::MoveRight, Some(CONTEXT)),
-        KeyBinding::new(
-            "enter",
-            input::Enter {
-                secondary: false,
-                shift: false,
-            },
-            Some(CONTEXT),
-        ),
-        KeyBinding::new(
-            "shift-left",
-            gpui_kit::base::actions::SelectLeft,
-            Some(CONTEXT),
-        ),
-        KeyBinding::new(
-            "shift-right",
-            gpui_kit::base::actions::SelectRight,
-            Some(CONTEXT),
-        ),
-        KeyBinding::new("shift-home", input::SelectToStartOfLine, Some(CONTEXT)),
-        KeyBinding::new("shift-end", input::SelectToEndOfLine, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-home", input::SelectToStart, Some(CONTEXT)),
-        KeyBinding::new("secondary-shift-end", input::SelectToEnd, Some(CONTEXT)),
-        KeyBinding::new(
-            "secondary-shift-left",
-            input::SelectToPreviousWordStart,
-            Some(CONTEXT),
-        ),
-        KeyBinding::new(
-            "secondary-shift-right",
-            input::SelectToNextWordEnd,
-            Some(CONTEXT),
-        ),
-        KeyBinding::new("secondary-a", input::SelectAll, Some(CONTEXT)),
-        // The inputs bind redo per platform; the editor accepts both spellings.
-        KeyBinding::new("secondary-shift-z", input::Redo, Some(CONTEXT)),
-        KeyBinding::new("secondary-y", input::Redo, Some(CONTEXT)),
+        KeyBinding::new("secondary-b", ToggleBold, page),
+        KeyBinding::new("secondary-i", ToggleItalic, page),
+        KeyBinding::new("secondary-u", ToggleUnderline, page),
+        KeyBinding::new("secondary-shift-s", ToggleStrike, page),
+        KeyBinding::new("secondary-e", ToggleCode, page),
+        KeyBinding::new("secondary-shift-h", ToggleHighlight, page),
+        KeyBinding::new("secondary-.", ToggleSuperscript, page),
+        KeyBinding::new("secondary-,", ToggleSubscript, page),
+        KeyBinding::new("secondary-r", ClearMarks, page),
+        KeyBinding::new("secondary-shift-k", EditLink, page),
+        KeyBinding::new("secondary-/", OpenCommandMenu, page),
+        KeyBinding::new("secondary-shift-e", OpenEmojiMenu, page),
+        KeyBinding::new("secondary-shift-2", OpenMentionMenu, page),
+        KeyBinding::new("secondary-shift-i", InsertImage, page),
+        KeyBinding::new("secondary-alt-0", SetParagraph, page),
+        KeyBinding::new("secondary-alt-1", SetHeading1, page),
+        KeyBinding::new("secondary-alt-2", SetHeading2, page),
+        KeyBinding::new("secondary-alt-3", SetHeading3, page),
+        KeyBinding::new("secondary-shift-8", ToggleBulletList, page),
+        KeyBinding::new("secondary-shift-7", ToggleOrderedList, page),
+        KeyBinding::new("secondary-shift-9", ToggleTaskList, page),
+        KeyBinding::new("secondary-shift-b", ToggleBlockquote, page),
+        KeyBinding::new("secondary-alt-c", ToggleCodeBlock, page),
+        KeyBinding::new("secondary-alt-h", InsertRule, page),
+        KeyBinding::new("secondary-d", DuplicateParagraph, page),
+        KeyBinding::new("secondary-shift-backspace", DeleteParagraph, page),
+        KeyBinding::new("secondary-shift-up", MoveParagraphUp, page),
+        KeyBinding::new("secondary-shift-down", MoveParagraphDown, page),
+        KeyBinding::new("secondary-shift-c", CopyParagraph, page),
     ]);
+    cx.bind_keys([
+        KeyBinding::new("enter", Enter, page),
+        KeyBinding::new("shift-enter", LineBreak, page),
+        KeyBinding::new("secondary-enter", Flip, page),
+        KeyBinding::new("tab", Nest, page),
+        KeyBinding::new("shift-tab", Lift, page),
+        KeyBinding::new("secondary-alt-enter", InsertRowBelow, page),
+        KeyBinding::new("secondary-alt-shift-enter", InsertRowAbove, page),
+        KeyBinding::new("secondary-alt-]", InsertColumnRight, page),
+        KeyBinding::new("secondary-alt-[", InsertColumnLeft, page),
+        KeyBinding::new("secondary-alt-backspace", DeleteRow, page),
+        KeyBinding::new("secondary-alt-shift-backspace", DeleteColumn, page),
+        KeyBinding::new("left", MoveLeft, page),
+        KeyBinding::new("right", MoveRight, page),
+        KeyBinding::new("up", MoveUp, page),
+        KeyBinding::new("down", MoveDown, page),
+        KeyBinding::new("home", MoveRowStart, page),
+        KeyBinding::new("end", MoveRowEnd, page),
+        KeyBinding::new("pageup", PageUp, page),
+        KeyBinding::new("pagedown", PageDown, page),
+        KeyBinding::new("shift-left", SelectLeft, page),
+        KeyBinding::new("shift-right", SelectRight, page),
+        KeyBinding::new("shift-up", SelectUp, page),
+        KeyBinding::new("shift-down", SelectDown, page),
+        KeyBinding::new("shift-home", SelectRowStart, page),
+        KeyBinding::new("shift-end", SelectRowEnd, page),
+        KeyBinding::new("secondary-home", MovePageStart, page),
+        KeyBinding::new("secondary-end", MovePageEnd, page),
+        KeyBinding::new("secondary-shift-home", SelectPageStart, page),
+        KeyBinding::new("secondary-shift-end", SelectPageEnd, page),
+        KeyBinding::new("backspace", Backspace, page),
+        KeyBinding::new("shift-backspace", Backspace, page),
+        KeyBinding::new("delete", Delete, page),
+        KeyBinding::new("secondary-backspace", DeleteWordLeft, page),
+        KeyBinding::new("secondary-delete", DeleteWordRight, page),
+        KeyBinding::new("secondary-a", SelectAll, page),
+        KeyBinding::new("secondary-c", input::Copy, page),
+        KeyBinding::new("secondary-x", input::Cut, page),
+        KeyBinding::new("secondary-v", input::Paste, page),
+        KeyBinding::new("secondary-z", Undo, page),
+        KeyBinding::new("secondary-shift-z", Redo, page),
+        KeyBinding::new("secondary-y", Redo, page),
+        KeyBinding::new("escape", Escape, page),
+    ]);
+    let word = if cfg!(target_os = "macos") { "alt" } else { "ctrl" };
+    cx.bind_keys([
+        KeyBinding::new(&format!("{word}-left"), MoveWordLeft, page),
+        KeyBinding::new(&format!("{word}-right"), MoveWordRight, page),
+        KeyBinding::new(&format!("{word}-shift-left"), SelectWordLeft, page),
+        KeyBinding::new(&format!("{word}-shift-right"), SelectWordRight, page),
+    ]);
+    for context in [CONTEXT, BOX_CONTEXT] {
+        cx.bind_keys([
+            KeyBinding::new("secondary-shift-m", AddComment, Some(context)),
+            KeyBinding::new("secondary-alt-m", CommentAtCaret, Some(context)),
+            KeyBinding::new("secondary-alt-n", NextComment, Some(context)),
+            KeyBinding::new("secondary-alt-p", PreviousComment, Some(context)),
+            KeyBinding::new("secondary-alt-r", ResolveComment, Some(context)),
+            KeyBinding::new("secondary-alt-shift-m", DeleteComment, Some(context)),
+        ]);
+    }
 }

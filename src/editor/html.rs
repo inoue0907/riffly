@@ -11,8 +11,7 @@ use std::fmt::Write as _;
 use gpui_kit::App;
 use scraper::{ElementRef, Html, Node};
 
-use super::block::{BlockAttrs, BlockContent, types};
-use super::grid::table_content;
+use super::block::{BlockAttrs, BlockContent, table_content, types};
 use super::mark::{Mark, MarkKind, MarkList};
 use super::view::RifflyEditor;
 
@@ -492,7 +491,7 @@ impl RifflyEditor {
             }
         };
 
-        for block in &self.blocks {
+        for block in self.page().blocks() {
             let ty = block.ty.as_ref();
             let list_tag = match ty {
                 types::BULLET_LIST | types::TASK_LIST => Some("ul"),
@@ -559,18 +558,16 @@ impl RifflyEditor {
                     let _ = writeln!(body, "<img src=\"{}\" alt=\"{}\">", escape(&src), escape(&alt));
                 }
                 types::TABLE => {
-                    if let Some(grid) = self.grid(block.id) {
-                        body.push_str("<table>\n");
-                        for row in 0..grid.rows() {
-                            let cell = if row == 0 { "th" } else { "td" };
-                            body.push_str("<tr>");
-                            for item in grid.row(row).unwrap_or_default() {
-                                let _ = write!(body, "<{cell}>{}</{cell}>", escape(item.text()));
-                            }
-                            body.push_str("</tr>\n");
+                    body.push_str("<table>\n");
+                    for (ix, row) in block.rows.iter().enumerate() {
+                        let cell = if ix == 0 { "th" } else { "td" };
+                        body.push_str("<tr>");
+                        for text in row {
+                            let _ = write!(body, "<{cell}>{}</{cell}>", escape(text));
                         }
-                        body.push_str("</table>\n");
+                        body.push_str("</tr>\n");
                     }
+                    body.push_str("</table>\n");
                 }
                 _ => {
                     let _ = writeln!(body, "<p>{inline}</p>");
