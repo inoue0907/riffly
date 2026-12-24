@@ -55,13 +55,7 @@ impl Page {
 
     fn clip(&self, first: usize, blocks: Vec<BlockContent>) -> Clip {
         let numbers = self.numbers();
-        let text = blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| !block.is_empty_paragraph())
-            .map(|(ix, block)| markdown::block_text(block, numbers[first + ix]))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let text = markdown::join(blocks.iter().zip(numbers[first..].iter().copied()));
         // The system's clipboard cannot hold nothing.
         let text = if text.is_empty() { "\n".to_string() } else { text };
         Clip { text, blocks, inline: false }

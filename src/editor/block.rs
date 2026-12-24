@@ -39,6 +39,9 @@ pub struct BlockAttrs {
     pub collapsed: bool,
     /// The number a numbered list begins at.
     pub start: Option<u64>,
+    /// A list item its file keeps a blank line above, apart from the item
+    /// before it. Kept so that saving does not respace a list.
+    pub spaced: bool,
     pub language: Option<SharedString>,
     pub src: Option<SharedString>,
     pub alt: Option<SharedString>,

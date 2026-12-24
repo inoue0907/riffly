@@ -16,6 +16,7 @@ These follow the general [editing rules](editing.md) except where stated here.
 
 * Bullets are •, ◦ and ▪ by indent level, repeating every three. Numbers are decimal, letters and roman in the same way.
 * Numbering runs through neighbouring items of one level, continues past nested items, and starts at the first item's `start` value.
+* A list keeps the spacing its file has: a blank line between two items stays, and none is added. A new item is spaced like the one it was split from, and a new list has no blank lines. An item gets one all the same where Markdown would otherwise read it as part of the text above it.
 * Clicking a to-do's box ticks it. A ticked to-do is struck through at half opacity.
 
 # Toggles and callouts
