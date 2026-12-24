@@ -62,7 +62,7 @@ impl BlockSpec for Paragraph {
     }
 
     fn placeholder(&self, _: &BlockAttrs) -> SharedString {
-        "Write, type '/' for commands…".into()
+        "Start writing…".into()
     }
 
     fn slash_items(&self) -> Vec<SlashItem> {
@@ -1114,10 +1114,8 @@ fn row_control(
         .flex()
         .items_center()
         .justify_center()
-        .when(!ctx.reveal_controls, |this| {
-            this.invisible()
-                .group_hover(super::view::group_name(id), |this| this.visible())
-        })
+        .invisible()
+        .group_hover(super::view::group_name(id), |this| this.visible())
         .child(
             Button::new(("drop-row", row))
                 .ghost()
@@ -1169,10 +1167,8 @@ fn column_controls(
         .w_full()
         // The table's frame is a pixel wide on each side.
         .px(gpui_kit::px(1.))
-        .when(!ctx.reveal_controls, |this| {
-            this.invisible()
-                .group_hover(super::view::group_name(id), |this| this.visible())
-        })
+        .invisible()
+        .group_hover(super::view::group_name(id), |this| this.visible())
         // With one column left there is nothing to take away.
         .when(columns > 1, |this| this.children(controls))
         .h(height)
@@ -1191,10 +1187,8 @@ fn add_row_button(ctx: &BlockContext, cx: &mut App) -> AnyElement {
         .justify_center()
         .cursor_pointer()
         .text_color(cx.theme().muted_foreground)
-        .when(!ctx.reveal_controls, |this| {
-            this.invisible()
-                .group_hover(super::view::group_name(id), |this| this.visible())
-        })
+        .invisible()
+        .group_hover(super::view::group_name(id), |this| this.visible())
         .hover(|this| this.bg(cx.theme().muted.opacity(0.6)))
         .child(super::ui::icon(
             "plus",
@@ -1229,10 +1223,8 @@ fn add_column_button(ctx: &BlockContext, cx: &mut App) -> AnyElement {
         .cursor_pointer()
         .rounded(ctx.theme.radius_sm)
         .text_color(cx.theme().muted_foreground)
-        .when(!ctx.reveal_controls, |this| {
-            this.invisible()
-                .group_hover(super::view::group_name(id), |this| this.visible())
-        })
+        .invisible()
+        .group_hover(super::view::group_name(id), |this| this.visible())
         .hover(|this| this.bg(cx.theme().muted.opacity(0.6)))
         .child(super::ui::icon(
             "plus",

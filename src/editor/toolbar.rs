@@ -30,7 +30,7 @@ pub struct LinkEditor {
 impl super::view::RifflyEditor {
     /// Whether the selection toolbar should be on screen.
     pub fn selection_toolbar_visible(&self, cx: &App) -> bool {
-        if self.suggestion_is_open() || self.drop_target.is_some() {
+        if self.suggestion_is_open() || self.context_menu_is_open() {
             return false;
         }
         // A comment box or a link card owns the selection while it is open;
@@ -131,15 +131,18 @@ impl super::view::RifflyEditor {
         self.toolbar_anchor(cx)
     }
 
-    /// Where the toolbar hangs: over the selected text, or over the first
-    /// block when whole blocks are selected.
+    /// Where the toolbar hangs: over the first line of what is
+    /// selected.
     fn toolbar_anchor(&self, cx: &App) -> Option<Point<Pixels>> {
         if self.has_block_selection() {
-            // Ask the block where its text is; the block's own box is inset
-            // from the glyphs by whatever the input keeps for itself.
+            let text = self
+                .selected_slices()
+                .into_iter()
+                .find(|(_, range)| !range.is_empty())
+                .and_then(|(ix, range)| self.blocks[ix].state.read(cx).range_to_bounds(&range));
             let id = self.selected_blocks().first().copied()?;
-            let origin = self
-                .block_text_origin(id, cx)
+            let origin = text
+                .map(|bounds| bounds.origin)
                 .or_else(|| self.block_bounds(id).map(|bounds| bounds.origin))?;
             return Some(origin + Point::new(px(0.), -cx.editor_theme().rems(0.5)));
         }

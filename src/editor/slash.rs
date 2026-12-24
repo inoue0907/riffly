@@ -1,4 +1,4 @@
-//! The suggestion menus: `/` for blocks, `:` for emoji, `@` for mentions.
+//! The suggestion menus: `Mod+/` for commands, `:` for emoji, `@` for mentions.
 //!
 //! One menu state serves all three. A trigger character typed at a word
 //! boundary opens it, the characters after it filter, Enter commits and
@@ -75,20 +75,20 @@ impl RifflyEditor {
         self.suggestion.is_some()
     }
 
-    /// Kept for the `/` affordances: the gutter `+` and `Mod+/`.
+    /// Kept for the `/` affordances: `Mod+/`.
     pub fn slash_menu_is_open(&self) -> bool {
         self.suggestion
             .as_ref()
             .is_some_and(|menu| menu.trigger == Trigger::Slash)
     }
 
-    /// Open the block menu at the caret, inserting the `/` if needed.
+    /// Open the command menu at the caret, inserting the `/` if needed.
     pub fn open_slash_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_suggestion(Trigger::Slash, window, cx);
     }
 
     /// Open a menu at the caret, typing its trigger character if it is not
-    /// already there — what the gutter `+`, `Mod+/` and the menu's own
+    /// already there — what `Mod+/` and the menu's own
     /// Mention and Emoji entries do.
     pub fn open_suggestion(&mut self, trigger: Trigger, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active_index() else { return };
@@ -166,7 +166,10 @@ impl RifflyEditor {
         let Some(character) = text[..caret].chars().next_back() else {
             return;
         };
-        let Some(trigger) = Trigger::from_character(character) else {
+        // A typed `/` is only a slash; `Mod+/` opens that menu.
+        let Some(trigger) =
+            Trigger::from_character(character).filter(|trigger| *trigger != Trigger::Slash)
+        else {
             return;
         };
         let start = caret - character.len_utf8();
@@ -431,7 +434,7 @@ impl RifflyEditor {
     }
 }
 
-/// Menu entries that open another menu, so `/` can reach emoji and mentions.
+/// Menu entries that open another menu, so it can reach emoji and mentions.
 const TRIGGER_ITEMS: &[super::block::SlashItem] = &[
     super::block::SlashItem {
         title: "Mention",

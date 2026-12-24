@@ -79,6 +79,14 @@ impl RifflyEditor {
             .capture_action(cx.listener(Self::on_escape))
             .capture_action(cx.listener(Self::on_select_up))
             .capture_action(cx.listener(Self::on_select_down))
+            .capture_action(cx.listener(Self::on_select_left))
+            .capture_action(cx.listener(Self::on_select_right))
+            .capture_action(cx.listener(Self::on_select_word_left))
+            .capture_action(cx.listener(Self::on_select_word_right))
+            .capture_action(cx.listener(Self::on_select_line_start))
+            .capture_action(cx.listener(Self::on_select_line_end))
+            .capture_action(cx.listener(Self::on_select_to_start))
+            .capture_action(cx.listener(Self::on_select_to_end))
             .capture_action(cx.listener(Self::on_select_all))
             .on_key_down(cx.listener(Self::on_typing_over_blocks))
             .capture_action(cx.listener(Self::on_copy))
@@ -269,7 +277,17 @@ impl RifflyEditor {
             cx.stop_propagation();
             return;
         }
-        let Some(ix) = self.active_index() else { return };
+        // Enter replaces what is selected, as any other key that types does.
+        if !action.secondary && self.has_block_selection() {
+            if self.replace_selected_nodes(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            self.delete_selected_blocks(window, cx);
+        }
+        let Some(ix) = self.active_index() else {
+            return;
+        };
 
         // Shift-Enter is a soft break: let the input insert the newline.
         if action.shift {
@@ -373,7 +391,13 @@ impl RifflyEditor {
             cx.stop_propagation();
             return;
         }
-        let Some(ix) = self.active_index() else { return };
+        if self.leave_selection(false, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let Some(ix) = self.active_index() else {
+            return;
+        };
         if !self.caret_on_first_row(ix, cx) {
             return;
         }
@@ -396,7 +420,13 @@ impl RifflyEditor {
             cx.stop_propagation();
             return;
         }
-        let Some(ix) = self.active_index() else { return };
+        if self.leave_selection(true, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let Some(ix) = self.active_index() else {
+            return;
+        };
         if !self.caret_on_last_row(ix, cx) {
             return;
         }
@@ -422,7 +452,13 @@ impl RifflyEditor {
         if self.link_editor_is_open() || self.comment_draft_is_open() {
             return;
         }
-        let Some(ix) = self.active_index() else { return };
+        if self.leave_selection(false, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let Some(ix) = self.active_index() else {
+            return;
+        };
         let (start, _, collapsed) = self.caret(ix, cx);
         if !collapsed || start != 0 {
             return;
@@ -441,7 +477,13 @@ impl RifflyEditor {
         if self.link_editor_is_open() || self.comment_draft_is_open() {
             return;
         }
-        let Some(ix) = self.active_index() else { return };
+        if self.leave_selection(true, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let Some(ix) = self.active_index() else {
+            return;
+        };
         let (start, _, collapsed) = self.caret(ix, cx);
         if !collapsed || start != self.blocks[ix].text.len() {
             return;
@@ -501,8 +543,30 @@ impl RifflyEditor {
         }
     }
 
-    /// Typing with whole blocks selected replaces them, the way it does in a
-    /// word processor and in block editors.
+    /// With nothing but images, rules or tables selected, put an empty
+    /// paragraph where they were. Answers whether that was the case.
+    fn replace_selected_nodes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let indexes = self.selected_indexes();
+        let Some(&at) = indexes.first() else {
+            return false;
+        };
+        if indexes.iter().any(|ix| self.is_textual(*ix, cx)) {
+            return false;
+        }
+        self.delete_selected_blocks(window, cx);
+        let at = at.min(self.blocks.len());
+        // Deleting everything already leaves an empty paragraph behind.
+        let id = match self.block_is_empty_paragraph(at) {
+            true => self.block_id_at(at).expect("checked above"),
+            false => self.insert_block(at, super::block::BlockContent::paragraph(""), window, cx),
+        };
+        self.focus_block(id, Caret::Start, window, cx);
+        true
+    }
+
+    /// Typing over a selection replaces it. An input that starts the selection
+    /// replaces its own part and the rest follows (`absorb_replaced_span`);
+    /// a selection starting on an image or a table has no input to do that.
     fn on_typing_over_blocks(
         &mut self,
         event: &gpui_kit::KeyDownEvent,
@@ -523,18 +587,16 @@ impl RifflyEditor {
             return;
         }
 
-        let at = self.selected_indexes().first().copied().unwrap_or(0);
-        self.delete_selected_blocks(window, cx);
-        let at = at.min(self.blocks.len());
-        // Deleting everything already leaves an empty paragraph behind; the
-        // typed character belongs in that one rather than in a second.
-        let id = match self.block_is_empty_paragraph(at) {
-            true => self.block_id_at(at).expect("checked above"),
-            false => self.insert_block(at, super::block::BlockContent::paragraph(""), window, cx),
-        };
-        self.focus_block(id, Caret::Start, window, cx);
-        if let Some(ix) = self.index_of(id) {
-            self.edit_block_text(ix, 0..0, &text, Some(text.len()), window, cx);
+        let first = self.selected_indexes().first().copied();
+        if first.is_none_or(|ix| self.is_textual(ix, cx)) {
+            return;
+        }
+        if !self.replace_selected_nodes(window, cx) {
+            self.delete_selected_blocks(window, cx);
+        }
+        if let Some(ix) = self.active_index() {
+            let (at, _, _) = self.caret(ix, cx);
+            self.edit_block_text(ix, at..at, &text, Some(at + text.len()), window, cx);
         }
         cx.stop_propagation();
     }
@@ -555,22 +617,16 @@ impl RifflyEditor {
             cx.stop_propagation();
             return;
         }
-        if !self.selected.is_empty() {
-            self.selected.clear();
-            cx.notify();
+        if self.has_block_selection() {
+            self.clear_block_selection(cx);
+            cx.stop_propagation();
             return;
         }
         // Escape out of a table cell selects the table itself.
         if let Some((block, _)) = self.focused_cell() {
             self.select_block_as_node(block, window, cx);
             cx.stop_propagation();
-            return;
         }
-        // Escape with a caret selects the block as a node.
-        let Some(id) = self.focused else { return };
-        self.selected = vec![id];
-        self.take_focus_from_blocks(window, cx);
-        cx.notify();
     }
 
     /// Mark shortcuts the toolbar mirrors; used by tests.

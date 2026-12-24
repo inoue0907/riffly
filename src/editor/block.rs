@@ -230,8 +230,6 @@ pub struct BlockContext<'a> {
     pub ordinal: usize,
     /// Child text areas, for specs whose caps ask for a grid.
     pub grid: Option<&'a super::grid::CellGrid>,
-    /// Review aid: draw hover-only controls as if the pointer were here.
-    pub reveal_controls: bool,
     /// Line height the block's input laid out with.
     pub line_height: Pixels,
     /// Width of the marker column this block's layout asks for.

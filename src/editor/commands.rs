@@ -9,8 +9,8 @@ use std::ops::Range;
 use gpui_kit::{App, Context, SharedString, Window};
 
 use super::block::{BlockAttrs, BlockContent, BlockId, BlockRegistry, BlockType, types};
-use super::mark::{Edit, HighlightColor, MarkKind, TextColor};
 use super::history::Step;
+use super::mark::{Edit, HighlightColor, MarkKind, MarkList, TextColor};
 use super::view::{Caret, DocumentChanged, RifflyEditor};
 
 impl RifflyEditor {
@@ -21,7 +21,7 @@ impl RifflyEditor {
     pub fn toggle_mark(&mut self, kind: MarkKind, _window: &mut Window, cx: &mut Context<Self>) {
         self.record(Step::Structural, cx);
         if self.has_block_selection() {
-            self.toggle_mark_over_selected_blocks(kind, cx);
+            self.toggle_mark_over_selection(kind, cx);
             return;
         }
         let Some((id, range)) = self.selection(cx) else {
@@ -55,79 +55,101 @@ impl RifflyEditor {
         cx.notify();
     }
 
-    /// With whole blocks selected a mark covers all of their text, and comes
-    /// off only when every one of them already carries it.
-    fn toggle_mark_over_selected_blocks(&mut self, kind: MarkKind, cx: &mut Context<Self>) {
-        let ids: Vec<BlockId> = self
-            .selected_blocks()
+    /// The stretches of text that formatting applies to: the selected part of
+    /// every block the selection crosses, or of the one block it is inside.
+    fn formatted_slices(&self, cx: &App) -> Vec<(BlockId, Range<usize>)> {
+        let slices: Vec<(usize, Range<usize>)> = if self.has_block_selection() {
+            self.selected_slices()
+        } else {
+            self.selection(cx)
+                .and_then(|(id, range)| Some((self.index_of(id)?, range)))
+                .into_iter()
+                .collect()
+        };
+        slices
             .into_iter()
-            .filter(|id| {
-                self.index_of(*id)
-                    .is_some_and(|ix| self.spec_at(ix, cx).caps().marks)
-            })
-            .collect();
-        if ids.is_empty() {
+            .filter(|(ix, range)| !range.is_empty() && self.spec_at(*ix, cx).caps().marks)
+            .map(|(ix, range)| (self.blocks[ix].id, range))
+            .collect()
+    }
+
+    /// Change the marks of each stretch, then repaint what changed.
+    fn format_slices(
+        &mut self,
+        slices: Vec<(BlockId, Range<usize>)>,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut MarkList, Range<usize>),
+    ) {
+        if slices.is_empty() {
             return;
         }
-        let everywhere = ids.iter().all(|id| {
-            self.block(*id)
-                .is_some_and(|block| block.marks.has(&kind, &(0..block.text.len())))
-        });
-
-        for id in ids {
-            let Some(ix) = self.index_of(id) else { continue };
-            let range = 0..self.blocks[ix].text.len();
-            if range.is_empty() {
+        for (id, range) in slices {
+            let Some(ix) = self.index_of(id) else {
                 continue;
-            }
-            if everywhere {
-                self.blocks[ix].marks.remove(&kind, &range);
-            } else {
-                self.blocks[ix].marks.add(kind.clone(), range);
-            }
+            };
+            change(&mut self.blocks[ix].marks, range);
             self.apply_decorations(id, cx);
         }
         cx.emit(DocumentChanged);
         cx.notify();
     }
 
+    /// A selection over several paragraphs takes a mark throughout, and loses
+    /// it only when every part already carries it.
+    fn toggle_mark_over_selection(&mut self, kind: MarkKind, cx: &mut Context<Self>) {
+        let slices = self.formatted_slices(cx);
+        let everywhere = self.has_mark_throughout(&slices, &kind);
+        self.format_slices(slices, cx, |marks, range| {
+            if everywhere {
+                marks.remove(&kind, &range);
+            } else {
+                marks.add(kind.clone(), range);
+            }
+        });
+    }
+
+    fn has_mark_throughout(&self, slices: &[(BlockId, Range<usize>)], kind: &MarkKind) -> bool {
+        !slices.is_empty()
+            && slices
+                .iter()
+                .all(|(id, range)| self.block(*id).is_some_and(|b| b.marks.has(kind, range)))
+    }
+
     pub fn set_mark(&mut self, kind: MarkKind, _window: &mut Window, cx: &mut Context<Self>) {
         self.record(Step::Structural, cx);
-        let Some((id, range)) = self.selection(cx) else {
-            return;
-        };
-        let Some(ix) = self.index_of(id) else { return };
-        if range.is_empty() || !self.spec_at(ix, cx).caps().marks {
-            return;
-        }
-        self.blocks[ix].marks.add(kind, range);
-        self.apply_decorations(id, cx);
-        cx.emit(DocumentChanged);
-        cx.notify();
+        let slices = self.formatted_slices(cx);
+        self.format_slices(slices, cx, |marks, range| marks.add(kind.clone(), range));
     }
 
     pub fn unset_mark(&mut self, kind: &MarkKind, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, range)) = self.selection(cx) else {
-            return;
-        };
-        let Some(ix) = self.index_of(id) else { return };
-        let range = if range.is_empty() {
-            let caret = range.start;
-            match self.blocks[ix].marks.mark_at(kind, caret) {
-                Some(mark) => mark.range.clone(),
-                None => return,
-            }
-        } else {
-            range
-        };
-        self.blocks[ix].marks.remove(kind, &range);
-        self.apply_decorations(id, cx);
-        cx.emit(DocumentChanged);
-        cx.notify();
+        let mut slices = self.formatted_slices(cx);
+        // A bare caret inside a mark takes the whole of that mark off.
+        if slices.is_empty()
+            && !self.has_block_selection()
+            && let Some((id, range)) = self.selection(cx)
+            && let Some(mark) = self
+                .block(id)
+                .and_then(|b| b.marks.mark_at(kind, range.start))
+        {
+            slices.push((id, mark.range.clone()));
+        }
+        self.format_slices(slices, cx, |marks, range| marks.remove(kind, &range));
     }
 
     /// Marks that apply at the caret — what the toolbar shows as active.
     pub fn active_marks(&self, cx: &App) -> Vec<MarkKind> {
+        if self.has_block_selection() {
+            let slices = self.formatted_slices(cx);
+            let Some((id, range)) = slices.first() else {
+                return Vec::new();
+            };
+            let mut marks = self
+                .block(*id)
+                .map(|block| block.marks.active(range))
+                .unwrap_or_default();
+            marks.retain(|kind| self.has_mark_throughout(&slices, kind));
+            return marks;
+        }
         let Some(id) = self.active_id() else {
             return Vec::new();
         };
@@ -141,6 +163,9 @@ impl RifflyEditor {
     }
 
     pub fn is_mark_active(&self, kind: &MarkKind, cx: &App) -> bool {
+        if self.has_block_selection() {
+            return self.has_mark_throughout(&self.formatted_slices(cx), kind);
+        }
         let Some(id) = self.active_id() else {
             return false;
         };
@@ -228,33 +253,31 @@ impl RifflyEditor {
     /// Tiptap `unsetAllMarks` — the template's "Reset formatting".
     pub fn unset_all_marks(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.record(Step::Structural, cx);
-        let Some((id, range)) = self.selection(cx) else {
-            return;
-        };
-        let Some(ix) = self.index_of(id) else { return };
-        let range = if range.is_empty() {
-            0..self.blocks[ix].text.len()
-        } else {
-            range
-        };
-        for kind in [
-            MarkKind::Bold,
-            MarkKind::Italic,
-            MarkKind::Underline,
-            MarkKind::Strike,
-            MarkKind::Code,
-            MarkKind::Link(SharedString::default()),
-            MarkKind::Highlight(None),
-            MarkKind::TextColor(TextColor::Default),
-            MarkKind::Superscript,
-            MarkKind::Subscript,
-        ] {
-            self.blocks[ix].marks.remove(&kind, &range);
+        let mut slices = self.formatted_slices(cx);
+        if slices.is_empty()
+            && !self.has_block_selection()
+            && let Some((id, _)) = self.selection(cx)
+            && let Some(ix) = self.index_of(id)
+        {
+            slices.push((id, 0..self.blocks[ix].text.len()));
+            self.blocks[ix].stored_marks = None;
         }
-        self.blocks[ix].stored_marks = None;
-        self.apply_decorations(id, cx);
-        cx.emit(DocumentChanged);
-        cx.notify();
+        self.format_slices(slices, cx, |marks, range| {
+            for kind in [
+                MarkKind::Bold,
+                MarkKind::Italic,
+                MarkKind::Underline,
+                MarkKind::Strike,
+                MarkKind::Code,
+                MarkKind::Link(SharedString::default()),
+                MarkKind::Highlight(None),
+                MarkKind::TextColor(TextColor::Default),
+                MarkKind::Superscript,
+                MarkKind::Subscript,
+            ] {
+                marks.remove(&kind, &range);
+            }
+        });
     }
 
     // ------------------------------------------------------------ node types
@@ -270,10 +293,11 @@ impl RifflyEditor {
         self.record(Step::Structural, cx);
         let ty = ty.into();
         if self.has_block_selection() {
+            let span = self.span;
             for id in self.selected_blocks() {
                 self.set_block_type(id, ty.clone(), attrs.clone(), window, cx);
             }
-            cx.notify();
+            self.set_span(span, window, cx);
             return;
         }
         let Some(id) = self.active_id() else { return };
@@ -301,10 +325,11 @@ impl RifflyEditor {
             } else {
                 (ty, attrs)
             };
+            let span = self.span;
             for id in self.selected_blocks() {
                 self.set_block_type(id, ty.clone(), attrs.clone(), window, cx);
             }
-            cx.notify();
+            self.set_span(span, window, cx);
             return;
         }
         let Some(id) = self.active_id() else { return };
@@ -651,10 +676,12 @@ impl RifflyEditor {
     pub fn lift_list_item(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.record(Step::Structural, cx);
         if self.has_block_selection() {
+            let span = self.span;
             let mut moved = false;
             for ix in self.selected_indexes() {
                 moved |= self.lift_block(ix, window, cx);
             }
+            self.set_span(span, window, cx);
             return moved;
         }
         let Some(ix) = self.active_index() else {
@@ -691,12 +718,11 @@ impl RifflyEditor {
                 .iter()
                 .map(|ix| self.blocks[*ix].content())
                 .collect();
-            let mut made = Vec::new();
+            let made = copies.len();
             for (offset, content) in copies.into_iter().enumerate() {
-                made.push(self.insert_block(last + 1 + offset, content, window, cx));
+                self.insert_block(last + 1 + offset, content, window, cx);
             }
-            self.selected = made;
-            cx.notify();
+            self.select_block_range(last + 1, last + made, window, cx);
             return;
         }
         let Some(ix) = self.active_index() else { return };
@@ -728,6 +754,24 @@ impl RifflyEditor {
 
     /// Move a block past its neighbour, taking focus with it.
     pub fn move_block(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.has_block_selection() {
+            let indexes = self.selected_indexes();
+            let (Some(&first), Some(&last)) = (indexes.first(), indexes.last()) else {
+                return;
+            };
+            let to = if delta < 0 {
+                let Some(to) = first.checked_sub(1) else {
+                    return;
+                };
+                to
+            } else if last + 1 < self.blocks.len() {
+                last + 2
+            } else {
+                return;
+            };
+            self.reorder_blocks(&self.selected_blocks(), to, cx);
+            return;
+        }
         self.record(Step::Structural, cx);
         let Some(ix) = self.active_index() else { return };
         let target = ix as isize + delta;
@@ -904,7 +948,13 @@ impl RifflyEditor {
 
     /// Put the active block's text on the clipboard.
     pub fn copy_active_block(&mut self, cx: &mut Context<Self>) {
-        let Some(ix) = self.active_index() else { return };
+        if self.has_block_selection() {
+            self.copy_selected_blocks(cx);
+            return;
+        }
+        let Some(ix) = self.active_index() else {
+            return;
+        };
         let text = self.blocks[ix].text.clone();
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
     }
