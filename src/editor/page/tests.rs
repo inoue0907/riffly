@@ -599,6 +599,28 @@ fn one_pasted_line_goes_into_the_text_and_several_become_paragraphs() {
 }
 
 #[test]
+fn marks_spelled_in_pasted_text_are_read() {
+    let mut page = paragraphs(&["ab"]);
+    caret(&mut page, 0, 1);
+    page.paste("x **y**", None);
+    assert_eq!(texts(&page), ["ax yb"]);
+    assert!(page.blocks()[0].marks.has(&MarkKind::Bold, &(3..4)));
+    assert!(!page.blocks()[0].marks.has(&MarkKind::Bold, &(4..5)));
+    assert_eq!(page.head(), Position::new(0, 4));
+
+    let mut page = paragraphs(&[""]);
+    page.paste("one\n*two* three", None);
+    assert_eq!(texts(&page), ["one", "two three"]);
+    assert!(page.blocks()[0].marks.is_empty());
+    assert!(page.blocks()[1].marks.has(&MarkKind::Italic, &(0..3)));
+
+    let mut page = table();
+    page.place_caret(Position::in_cell(1, (0, 0), 1));
+    page.paste("**y**", None);
+    assert_eq!(page.blocks()[1].rows[0][0], "a**y**");
+}
+
+#[test]
 fn pasting_in_code_and_cells_keeps_the_text_as_it_is() {
     let mut code = page(&[(types::CODE_BLOCK, "")]);
     code.paste("# a\n- b", None);

@@ -10,6 +10,7 @@ mod context_menu;
 mod highlight;
 mod history;
 pub mod html;
+mod inline;
 pub mod mark;
 pub mod markdown;
 mod page;

@@ -3,8 +3,8 @@
 
 use super::edit::part;
 use super::{BlockContent, Cover, MarkKind, Page, types};
-use crate::editor::mark::ThreadId;
-use crate::editor::markdown;
+use crate::editor::mark::{MarkList, ThreadId};
+use crate::editor::{inline, markdown};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clip {
@@ -80,20 +80,28 @@ impl Page {
         }
         let line = text.strip_suffix('\n').unwrap_or(&text);
         if !line.contains('\n') {
-            return self.insert_text(line);
+            let (read, marks) = inline::parse(line);
+            if marks.is_empty() {
+                return self.insert_text(line);
+            }
+            self.cut_out();
+            self.insert_with(&read, &marks);
+            return true;
         }
         let blocks = markdown::parse(&text)
             .into_iter()
             .flat_map(|block| {
                 // In a file these lines are one paragraph; pasted, each is one.
-                let lines: Vec<BlockContent> = if block.is(types::PARAGRAPH) {
-                    let indent = block.indent;
-                    let lines = block.text.split('\n');
-                    lines.map(|line| BlockContent::paragraph(line).with_indent(indent)).collect()
-                } else {
-                    vec![block]
-                };
-                lines
+                if !block.is(types::PARAGRAPH) {
+                    return vec![block];
+                }
+                let mut start = 0;
+                let lines = block.text.split('\n').map(|line| {
+                    let range = start..start + line.len();
+                    start = range.end + 1;
+                    part(&block, range)
+                });
+                lines.collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         self.insert_blocks(blocks)
@@ -119,13 +127,21 @@ impl Page {
         let Some(content) = blocks.pop() else {
             return false;
         };
-        let at = self.head();
         // Plain text takes on the look of its new place, as typed text does.
-        let plain = content.marks.is_empty();
-        self.insert_marked(&content.text, if plain { &marks } else { &[] });
-        if !plain && at.cell.is_none() && self.blocks[at.block].is_prose() {
-            self.block_mut(at.block).marks.append(&content.marks, at.offset);
+        if content.marks.is_empty() {
+            self.insert_marked(&content.text, &marks);
+        } else {
+            self.insert_with(&content.text, &content.marks);
         }
         true
+    }
+
+    /// Text at the caret with marks of its own, where marks can be.
+    fn insert_with(&mut self, text: &str, marks: &MarkList) {
+        let at = self.head();
+        self.insert_marked(text, &[]);
+        if at.cell.is_none() && self.blocks[at.block].is_prose() {
+            self.block_mut(at.block).marks.append(marks, at.offset);
+        }
     }
 }
