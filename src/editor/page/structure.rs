@@ -13,12 +13,12 @@ pub enum Nest {
 }
 
 impl Page {
-    /// Changes a block's type, keeping its text, nesting and, unless the new
-    /// type is code, its marks.
+    /// Changes a block's type, keeping its text, nesting, spacing and, unless
+    /// the new type is code, its marks.
     pub(super) fn retype(&mut self, ix: usize, ty: &'static str, attrs: BlockAttrs) {
         let block = self.block_mut(ix);
         block.ty = ty.into();
-        block.attrs = attrs;
+        block.attrs = BlockAttrs { spaced: block.attrs.spaced, ..attrs };
         if ty == types::CODE_BLOCK {
             block.marks = MarkList::default();
         }

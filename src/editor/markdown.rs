@@ -18,7 +18,7 @@ use super::view::RifflyEditor;
 const CALLOUT_PREFIX: &str = "[!NOTE]";
 
 impl RifflyEditor {
-    /// The whole document as markdown, block by block, blank-line separated.
+    /// The whole document as markdown.
     pub fn to_markdown(&self, _cx: &App) -> String {
         write(self.page())
     }
@@ -26,17 +26,47 @@ impl RifflyEditor {
 
 /// A page as a file's text.
 pub fn write(page: &Page) -> String {
-    let numbers = page.numbers();
-    let blocks: Vec<String> = page
-        .blocks()
-        .iter()
-        .zip(numbers)
-        .filter(|(block, _)| !block.is_empty_paragraph())
-        .map(|(block, number)| block_text(block, number))
-        .collect();
-    let mut text = blocks.join("\n\n");
+    let blocks = page.blocks().iter().map(|block| &block.content);
+    let mut text = join(blocks.zip(page.numbers()));
     text.push('\n');
     text
+}
+
+/// Blocks as markdown, each with the number it shows. A blank line stands
+/// between two blocks, except between list items that are not spaced.
+pub fn join<'a>(blocks: impl IntoIterator<Item = (&'a BlockContent, u64)>) -> String {
+    let mut text = String::new();
+    let mut above: Option<&BlockContent> = None;
+    // An empty paragraph is not written, but it does part two lists.
+    let mut parted = false;
+    for (block, number) in blocks {
+        if block.is_empty_paragraph() {
+            parted = true;
+            continue;
+        }
+        if let Some(above) = above {
+            let tight = !parted && follows_closely(above, block, number);
+            text.push_str(if tight { "\n" } else { "\n\n" });
+        }
+        text.push_str(&block_text(block, number));
+        above = Some(block);
+        parted = false;
+    }
+    text
+}
+
+/// Whether an item is written right under the item above it.
+fn follows_closely(above: &BlockContent, block: &BlockContent, number: u64) -> bool {
+    let is_item = |block: &BlockContent| block.is_list_item() || block.is(types::TOGGLE);
+    // A nested list that begins empty or not at 1 would be read as more of the
+    // text above it, and a second line is read as a paragraph after its item.
+    let read_as_text = block.indent > above.indent
+        && (block.text.is_empty() || block.is(types::ORDERED_LIST) && number != 1);
+    is_item(above)
+        && is_item(block)
+        && !block.attrs.spaced
+        && !above.text.contains('\n')
+        && !read_as_text
 }
 
 /// One block as markdown; `number` is what a numbered item shows.
@@ -375,11 +405,15 @@ pub fn parse(source: &str) -> Vec<BlockContent> {
 
         if let Some((ty, attrs, text)) = list_item(line) {
             flush(&mut paragraph, paragraph_indent, &mut blocks);
-            blocks.push(
-                prose(ty, text)
-                    .with_attrs(attrs)
-                    .with_indent(indent),
-            );
+            let spaced = ix > 0 && lines[ix - 1].trim().is_empty();
+            // The first item has none above it to be apart from. It takes
+            // after the second, for the items that will be split off it.
+            let items = blocks.iter().rev().take_while(|block| block.is_list_item()).count();
+            if items == 1 && let Some(first) = blocks.last_mut() {
+                first.attrs.spaced = spaced;
+            }
+            let attrs = BlockAttrs { spaced: spaced && items > 0, ..attrs };
+            blocks.push(prose(ty, text).with_attrs(attrs).with_indent(indent));
             ix += 1;
             continue;
         }
@@ -469,6 +503,37 @@ mod tests {
         assert!(blocks.iter().all(|block| !block.marks.is_empty()), "{blocks:?}");
         assert_eq!(blocks[1].text, "Some text\nand code");
         assert_eq!(write(&Page::new(blocks)), source);
+    }
+
+    #[test]
+    fn a_list_keeps_its_spacing() {
+        for source in [
+            "- one\n- two\n    - nested\n- three\n",
+            "- one\n\n- two\n\n- three\n",
+            "- one\n- two\n\n- another\n- list\n",
+            "1. one\n2. two\n\ntext\n\n- [ ] three\n- [x] four\n\n- \n- five\n",
+        ] {
+            assert_eq!(write(&Page::new(parse(source))), source);
+        }
+    }
+
+    #[test]
+    fn new_items_are_written_without_blank_lines() {
+        let item = |text: &str| BlockContent::new(types::BULLET_LIST, text);
+        let blocks = vec![item("a"), item("b"), BlockContent::paragraph(""), item("c")];
+        assert_eq!(write(&Page::new(blocks)), "- a\n- b\n\n- c\n");
+    }
+
+    #[test]
+    fn an_item_that_would_be_read_as_text_keeps_its_blank_line() {
+        let start = BlockAttrs { start: Some(3), ..Default::default() };
+        let numbered = BlockContent::new(types::ORDERED_LIST, "b").with_attrs(start);
+        let item = |text: &str| BlockContent::new(types::BULLET_LIST, text);
+        let page = Page::new(vec![item("a"), numbered.with_indent(1)]);
+        assert_eq!(write(&page), "- a\n\n    3. b\n");
+        let page = Page::new(vec![item("a"), item("").with_indent(1)]);
+        assert_eq!(write(&page), "- a\n\n    - \n");
+        assert_eq!(write(&Page::new(vec![item("a\nb"), item("c")])), "- a\nb\n\n- c\n");
     }
 
     #[test]

@@ -758,6 +758,25 @@ fn a_saved_page_reads_back_the_same() {
 }
 
 #[test]
+fn an_item_added_to_a_list_is_spaced_like_the_list() {
+    for (source, saved) in [("- a\n- b\n", "- a\n- x\n- b\n"), ("- a\n\n- b\n", "- a\n\n- x\n\n- b\n")] {
+        let mut page = Page::new(markdown::parse(source));
+        caret(&mut page, 0, 1);
+        page.split();
+        page.insert_text("x");
+        assert_eq!(markdown::write(&page), saved);
+    }
+}
+
+#[test]
+fn a_list_of_another_type_keeps_its_spacing() {
+    let mut page = Page::new(markdown::parse("- a\n\n- b\n- c\n"));
+    select(&mut page, (0, 0), (2, 1));
+    page.set_type(types::ORDERED_LIST, 0);
+    assert_eq!(markdown::write(&page), "1. a\n\n2. b\n3. c\n");
+}
+
+#[test]
 fn attributes_survive_a_change_of_text_only() {
     let mut page = Page::new(vec![
         BlockContent::new(types::CODE_BLOCK, "a").with_attrs(BlockAttrs::language("rust")),

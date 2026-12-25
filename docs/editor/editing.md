@@ -63,7 +63,7 @@ Turn into, duplicate, delete, move up and move down act on every paragraph the s
 # Clipboard
 
 * Copying within one paragraph gives its plain text.
-* Copying across paragraphs gives markdown, [marks](formatting.md) included, with a blank line between blocks: `world\n\nmiddle\n\nGoodbye`. The first and last block give only their selected part. Tables come out as markdown tables.
+* Copying across paragraphs gives markdown, [marks](formatting.md) included, with a blank line between blocks, except inside a [list](blocks.md#lists) that has none: `world\n\nmiddle\n\nGoodbye`. The first and last block give only their selected part. Tables come out as markdown tables.
 * Pasting one line inserts it at the caret. Pasting several lines makes a paragraph of each, reading the markdown line prefixes. Marks spelled in the pasted text are read too. In a code block and in a table cell the text is inserted as it is.
 
 # Undo
